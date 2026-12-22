@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+while [[ $1 != ubuntu@* ]]; do shift; done; shift
+[[ -f "$FAKE/ssh-down" ]] && exit 255
+mkdir -p "$FAKE/remote"; cd "$FAKE/remote" && exec bash -c "$*"

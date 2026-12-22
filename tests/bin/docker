@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# pretend Docker: "run -d" starts the fake server, "exec" runs the REAL vllm benchmark tool
+echo "docker $*" >> "$FAKE/docker.log"
+case "$1" in
+  info|pull) ;;
+  image) echo "vllm/vllm-openai@sha256:test";;
+  run) if [[ " $* " == *" -d "* ]]; then
+         a=("$@"); for i in "${!a[@]}"; do [[ ${a[i]} == *:/results ]] && echo "${a[i]%:/results}" > "$FAKE/results-dir"; done
+         [[ "$*" == *marlin* ]] && touch "$FAKE/marlin"
+         python3 "$TESTS/fake_server.py" 8000 & echo $! > "$FAKE/server.pid"
+       else echo /model; fi;;
+  inspect) kill -0 "$(cat "$FAKE/server.pid")" 2>/dev/null && echo true || echo false;;
+  logs) [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && echo "falling back to the slow and unoptimized emulation backend"; exit 0;;
+  rm) [[ -f "$FAKE/server.pid" ]] && kill "$(cat "$FAKE/server.pid")" 2>/dev/null; rm -f "$FAKE/server.pid"; exit 0;;
+  exec) shift 2; shift; a=(); while [[ $# -gt 0 ]]; do case "$1" in
+          --result-dir) a+=(--result-dir "$(cat "$FAKE/results-dir")"); shift 2;; *) a+=("$1"); shift;; esac; done
+        exec "$VLLM" "${a[@]}" --tokenizer "$FAKE/tok";;
+esac

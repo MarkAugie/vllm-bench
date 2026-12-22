@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# pretend scp: a local copy into or out of $FAKE/remote
+a=(); while [[ $# -gt 0 ]]; do case "$1" in -o|-i) shift 2;; -*) shift;; *) a+=("${1/#ubuntu@127.0.0.1:/$FAKE/remote/}"); shift;; esac; done
+exec cp -r "${a[@]}"
