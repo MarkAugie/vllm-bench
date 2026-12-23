@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# pretend sudo: runs the command as the normal user, so a test can never change this computer
+[[ "$1" != -n ]] || shift
+exec "$@"

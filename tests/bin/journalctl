@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+echo "2026-12-23T23:20:35+0000 host systemd[1]: Reloading requested from client PID 1 (test)..."
+echo "2026-12-23T23:20:36+0000 host systemd[1]: Started something else."

@@ -61,6 +61,7 @@ It uses vLLM's own benchmark tool (`vllm bench serve`). Every request writes its
 ## Good to know
 
 - **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, 17.4 GB. NVFP4 is a 4-bit format that only NVIDIA's Blackwell cards (RTX 50 series, B200) calculate with directly. On older cards vLLM keeps the weights in 4 bits and does the math in 16 bits. That path ("Marlin") worked on an A100 and is reported working on RTX 3090s, but Meta lists this file for Blackwell cards only. `result.json` records which path vLLM used: `native`, `marlin`, `emulation`, or `null` if its log doesn't say.
+- **If the container loses the GPU:** on some machines a system reload cuts a running container off from the GPU ([NVIDIA's explanation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html)). If that happens while the server starts, `bench.sh` tries once more with a new container and `result.json` says so (`gpu_lost_retries`). On rented machines only, `lambda.sh` also applies NVIDIA's workaround to Docker first. `bench.sh` never does that on your own computer. `docker.txt` in the results has the details.
 - **Two smaller cards:** the model is split across all GPUs in the machine. `--gpus 1` uses one.
 - **Not measured:** draft-model speedups (DFlash). Random text makes them look worse than they are.
 - One run per point. Repeat a run before trusting a small difference.

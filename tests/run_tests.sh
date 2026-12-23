@@ -6,6 +6,8 @@ export TESTS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$TESTS")"; export VLLM="${VLLM:-$(command -v vllm)}"
 [[ -x "$VLLM" ]] || { echo "set VLLM to the vllm program"; exit 1; }
 export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10 WATCH_EVERY=1 WATCH_MISSING=5
+export DOCKER_DAEMON_JSON="$FAKE/etc/daemon.json"   # on its own line: FAKE has to exist first
+[[ "$DOCKER_DAEMON_JSON" == /tmp/* ]] || { echo "refusing to run: $DOCKER_DAEMON_JSON"; exit 1; }
 WORK="$(mktemp -d)"; cp "$ROOT"/*.sh "$ROOT"/summarize.py "$WORK/"; cd "$WORK"
 trap 'kill $(jobs -p) 2>/dev/null; docker rm -f x' EXIT
 "$(dirname "$(readlink -f "$VLLM")")/python3" - "$FAKE/tok" <<'PY' || exit 1
@@ -19,13 +21,14 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,api-down,refuse-terminate,ssh-down,key-in-env} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
 ok "bench.sh finishes"                      '[[ $rc == 0 ]] || { tail -20 a.log; false; }'
 ok "four runs, none failed, no zeros"       'jq -e "(.runs|length)==4 and all(.runs[]; .failed==0 and .tokens_per_s>0 and .ttft_ms_p95>0 and .usd_per_million_output_tokens>0 and .peak_mem_gb==29.3)" $R/result.json'
 ok "each run used different prompts"        '[[ $(grep -o -- "--seed [0-9]*" "$FAKE/docker.log" | sort -u | wc -l) == 4 ]]'
+cp "$R/result.json" "$FAKE/first.json"; R0="$FAKE/first.json"
 ok "server is removed at the end"           '[[ ! -f "$FAKE/server.pid" ]]'
 ok "math path: Marlin, from the server log" 'jq -e ".math_path==\"marlin\" and .math_kernels==[\"MarlinNvFp4LinearKernel\"]" $R/result.json'
 path() { rm -rf p; mkdir -p p/raw; cp "$R"/raw/* p/raw/; FAKE_KERNEL=$1 docker logs x > p/server.log; python3 summarize.py p; [[ "$(jq -r .math_path p/result.json)" == "$2" ]]; }
@@ -41,9 +44,21 @@ reset; FAKE_GPU="NVIDIA GeForce RTX 3090" FAKE_DRIVER=570.1 ./bench.sh 1 > a.log
 reset; t=$SECONDS; MINUTE=25 ./bench.sh --max-minutes 1 --profile chat 200 400 800 1600 3200 > a.log 2>&1; rc=$?
 ok "time limit interrupts a running test"   '[[ $rc != 0 && $((SECONDS-t)) -lt 60 && ! -f "$FAKE/server.pid" ]] && grep -q "Time limit" a.log'
 
+starts() { grep -c "^docker run -d" "$FAKE/docker.log"; }
+ok "normal run: no retry recorded"          'jq -e ".gpu_lost_retries==0" $R0'
+reset; echo 1 > "$FAKE/gpu-lost"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "GPU lost once: new container, recorded" '[[ $rc == 0 && $(starts) == 2 ]] && jq -e ".gpu_lost_retries==1 and .runs[0].failed==0" results/*/result.json && ls results/*/server-attempt-1.log'
+ok "Docker details saved, with reloads"     'grep -q "systemd, v2" results/*/docker.txt && grep -q "Toolkit CLI version" results/*/docker.txt && grep -q "Reloading requested" results/*/docker.txt && ! grep -q "Started something" results/*/docker.txt'
+ok "bench.sh leaves Docker settings alone"  '[[ ! -e "$DOCKER_DAEMON_JSON" ]] && ! grep -q systemctl "$FAKE/docker.log" && ! grep -qE "daemon.json|systemctl .*restart docker.*cgroup" bench.sh'
+reset; echo 9 > "$FAKE/gpu-lost"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "GPU lost twice: stops, clear message"   '[[ $rc != 0 && $(starts) == 2 ]] && grep -q "lost sight of the GPU again" a.log && grep -q "ValueError: vLLM needs Triton" a.log && [[ ! -e "$(echo results/*/result.json)" ]]'
+reset; touch "$FAKE/crash"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "other crash: no retry, first error shown" '[[ $rc != 0 && $(starts) == 1 ]] && grep -q "ValueError: disk is full" a.log && ! grep -q "lost sight" a.log'
+
 gone() { [[ $(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq '.data|length') == 0 ]]; }
 reset; ./lambda.sh run --quick 1 2 > a.log 2>&1; rc=$?
 ok "lambda.sh: whole job works"             '[[ $rc == 0 ]] || { tail -30 a.log; false; }'
+ok "rented machine: Docker setting added, then the container" 'jq -e ".\"exec-opts\"==[\"native.cgroupdriver=cgroupfs\"]" "$DOCKER_DAEMON_JSON" && [[ "$(grep -nE "^systemctl restart docker|^docker run -d" "$FAKE/docker.log" | sed -n 1p)" == *systemctl* ]] && grep -q "cgroupfs, v2" results/*/docker.txt'
 ok "results came home, with the price"      'jq -e ".usd_per_hour==1.99 and (.runs|length)==4" results/*/result.json'
 ok "picked California"                      'grep launch "$FAKE/api.log" | grep -q us-west-2'
 ok "instance terminated"                    gone
@@ -61,6 +76,13 @@ for odd in '{"data":{"instance_ids":[null]}}' '{"data":{"instance_ids":["null"]}
   reset; echo "$odd" > "$FAKE/odd-launch"; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
   ok "odd launch answer $odd: terminated"   '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Terminating i1" a.log'
 done
+old='{"runtimes":{"nvidia":{"path":"nvidia-container-runtime"}},"exec-opts":["native.cgroupdriver=systemd","isolation=x"],"log-driver":"local"}'
+reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "Docker settings merged, the rest kept"  '[[ $rc == 0 ]] && jq -e --argjson o "$old" "del(.\"exec-opts\")==(\$o|del(.\"exec-opts\")) and .\"exec-opts\"==[\"isolation=x\",\"native.cgroupdriver=cgroupfs\"]" "$DOCKER_DAEMON_JSON"'
+reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "Docker won't restart: old settings back, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "$old" ]] && gone'
+reset; mkdir -p "$FAKE/etc"; echo "not json" > "$DOCKER_DAEMON_JSON"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "unreadable Docker settings: untouched, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "not json" ]] && gone'
 drop() { rm -f "$FAKE"/{hidden,api-down,refuse-terminate}; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }
 reset; touch "$FAKE"/{lose-launch,hidden}; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
 ok "answer lost, never appears: red warning, watchdog stays" '[[ $rc != 0 ]] && dogs >/dev/null && grep -q "may still be billing" a.log && ! grep -q "Terminated" a.log'; drop

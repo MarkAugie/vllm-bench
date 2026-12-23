@@ -110,6 +110,23 @@ SLUG=$(printf '%s' "$LABEL" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' |
 OUT="${OUT:-$HERE/results/$(date +%Y%m%d-%H%M)-$SLUG}"
 mkdir -p "$OUT/raw"; OUT="$(cd "$OUT" && pwd)"
 
+# ---------- Docker details, to explain a container that loses the GPU (only reads, changes nothing) ----------
+BEGAN=$(date +%s)
+docker_details() {
+  echo "Cgroup driver and version: $("${DOCKER[@]}" info --format '{{.CgroupDriver}}, v{{.CgroupVersion}}' 2>&1)"
+  echo "Docker: $("${DOCKER[@]}" version --format 'client {{.Client.Version}}, server {{.Server.Version}}' 2>&1)"
+  echo "runc: $("${DOCKER[@]}" info --format '{{.RuncCommit.ID}}' 2>&1)"
+  echo "NVIDIA Container Toolkit: $(nvidia-ctk --version 2>&1 | tr '\n' ' ')"
+}
+systemd_reloads() {
+  local log
+  echo; echo "systemd reloads during the run:"
+  if log=$(sudo -n journalctl --no-pager -o short-iso --since "@$BEGAN" _PID=1 2>/dev/null </dev/null) || log=$(journalctl --no-pager -o short-iso --since "@$BEGAN" _PID=1 2>/dev/null </dev/null); then
+    grep -i 'reload' <<<"$log" || echo "none found (without sudo, some of the journal can be hidden)"
+  else echo "the journal can't be read here"; fi
+}
+docker_details > "$OUT/docker.txt" || true
+
 # ---------- always clean up ----------
 SAMPLER="" ; TIMER="" ; MAIN=$$
 cleanup() {
@@ -119,6 +136,7 @@ cleanup() {
   [[ -z "$TIMER" ]] || kill "$TIMER" 2>/dev/null
   "${DOCKER[@]}" logs "$NAME" > "$OUT/server.log" 2>&1
   "${DOCKER[@]}" rm -f "$NAME" >/dev/null 2>&1
+  systemd_reloads >> "$OUT/docker.txt" 2>/dev/null
   # files written by the container belong to root
   [[ -w "$OUT/raw" ]] && [[ -z "$(find "$OUT/raw" ! -user "$(id -u)" -print -quit)" ]] || sudo -n chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null
   echo "Server stopped, GPU memory released."
@@ -143,7 +161,30 @@ T0=$(date +%s)
 DL_SECONDS=$(( $(date +%s) - T0 )); echo "Model ready after ${DL_SECONDS}s."
 
 # ---------- 3. start the server ----------
+RETRIES=0
+# The container can lose sight of the GPU while vLLM starts, for example when systemd reloads on the host.
+# Only a new container gets it back.
+gpu_lost() { grep -qi 'initialize NVML' "$1"; }
+show_error() {   # the first real error, which is usually far above the last lines
+  local first; echo; echo "Last lines of the server log:"; tail -n 12 "$1" | cut -c1-300
+  first=$(grep -m1 -nE '(^|\] ?|\) ?)[A-Za-z_.]*(Error|Exception): ' "$1") || first=$(grep -m1 -nE 'ERROR|rror:' "$1") || first="none found"
+  printf '\n\033[1mFirst error in the server log (line number first):\033[0m\n%s\n' "$(cut -c1-600 <<<"$first")"
+  if gpu_lost "$1"; then printf 'Before or around it, the container lost sight of the GPU:\n%s\n' "$(grep -m1 -ni 'initialize NVML' "$1" | cut -c1-300)"; fi
+}
 start_server() {
+  local rc=0
+  launch_server "$@" || rc=$?
+  if [[ $rc -eq 3 && $RETRIES -eq 0 ]]; then
+    RETRIES=1; cp "$OUT/server.log" "$OUT/server-attempt-1.log"
+    echo "The container lost sight of the GPU while starting. Trying once more with a new container."
+    rc=0; launch_server "$@" || rc=$?
+  fi
+  [[ $rc -ne 0 ]] || return 0
+  show_error "$OUT/server.log"
+  [[ $rc -ne 3 ]] || die "The container lost sight of the GPU again, also with a new container. This is a problem between Docker and the GPU driver on this machine, not the model. Details: docker.txt and server.log in the results folder."
+  die "The vLLM server stopped while starting. The first error is just above, the whole log is server.log in the results folder."
+}
+launch_server() {   # returns 3 when the server died after losing the GPU, 1 when it died of something else
   "${DOCKER[@]}" rm -f "$NAME" >/dev/null 2>&1 || true
   "${DOCKER[@]}" run -d --name "$NAME" --gpus all --ipc=host -p "127.0.0.1:${PORT}:8000" \
     ${ENVS[@]+"${ENVS[@]}"} -e HF_HUB_OFFLINE=1 \
@@ -151,11 +192,13 @@ start_server() {
     "$MODEL" --served-model-name bench --tensor-parallel-size "$GPUS" \
     --max-model-len "$CTX" --max-num-seqs "$(( MAX_USERS > 64 ? MAX_USERS : 64 ))" \
     --gpu-memory-utilization "$MEM_UTIL" --limit-mm-per-prompt '{"image":0,"video":0}' \
-    ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} "$@" >/dev/null
+    ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} "$@" >/dev/null 2> "$OUT/server.log" || { cat "$OUT/server.log" >&2; return 1; }
   local t0; t0=$(date +%s)
   until curl -fsS -m 5 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; do
     if [[ "$("${DOCKER[@]}" inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" != true ]]; then
-      "${DOCKER[@]}" logs --tail 40 "$NAME" >&2 || true; die "The vLLM server stopped while starting. The reason is in the lines above."
+      echo; "${DOCKER[@]}" logs "$NAME" > "$OUT/server.log" 2>&1 || true
+      if gpu_lost "$OUT/server.log"; then return 3; fi
+      return 1
     fi
     [[ $(( $(date +%s) - t0 )) -lt 1800 ]] || die "The server wasn't ready after 30 minutes."
     sleep 5; printf '.'
@@ -195,7 +238,7 @@ for profile in "${PROFILES[@]}"; do
     kill "$SAMPLER" 2>/dev/null || true; wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
     # Rewritten after every step, so a run cut short still leaves usable results.
     python3 "$HERE/summarize.py" "$OUT" --label "$LABEL" --model "$MODEL" --image "${DIGEST:-$IMAGE}" \
-      --gpu "$GPU_NAME" --gpus "$GPUS" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" \
+      --gpu "$GPU_NAME" --gpus "$GPUS" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" --retries "$RETRIES" \
       --load-seconds "$LOAD_SECONDS" --download-seconds "$DL_SECONDS"
   done
 done

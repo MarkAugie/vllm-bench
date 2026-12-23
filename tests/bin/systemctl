@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# pretend systemctl: only writes down what was asked. restart-fails: the first restart fails
+echo "systemctl $*" >> "$FAKE/docker.log"
+if [[ "$1" == restart && -f "$FAKE/restart-fails" ]]; then rm -f "$FAKE/restart-fails"; exit 1; fi
+exit 0

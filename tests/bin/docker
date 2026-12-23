@@ -2,18 +2,28 @@
 # pretend Docker: "run -d" starts the fake server, "exec" runs the REAL vllm benchmark tool
 echo "docker $*" >> "$FAKE/docker.log"
 case "$1" in
-  info|pull) ;;
+  pull) ;;
+  info) if [[ "$*" == *CgroupDriver* ]]; then d=systemd; grep -qs cgroupdriver=cgroupfs "$DOCKER_DAEMON_JSON" && d=cgroupfs; [[ "$*" == *CgroupVersion* ]] && d="$d, v2"; echo "$d"; fi;;
+  version) echo "client 29.0, server 29.0";;
   image) echo "vllm/vllm-openai@sha256:test";;
   run) if [[ " $* " == *" -d "* ]]; then
+         # gpu-lost holds how many more containers lose the GPU; crash: dies of something else
+         n=$(cat "$FAKE/gpu-lost" 2>/dev/null || echo 0)
+         if [[ $n -gt 0 ]]; then echo $((n - 1)) > "$FAKE/gpu-lost"; echo nvml > "$FAKE/dead"; exit 0; fi
+         if [[ -f "$FAKE/crash" ]]; then echo other > "$FAKE/dead"; exit 0; fi
          a=("$@"); for i in "${!a[@]}"; do [[ ${a[i]} == *:/results ]] && echo "${a[i]%:/results}" > "$FAKE/results-dir"; done
          [[ "$*" == *marlin* ]] && touch "$FAKE/marlin"
          python3 "$TESTS/fake_server.py" 8000 & echo $! > "$FAKE/server.pid"
        else echo /model; fi;;
-  inspect) kill -0 "$(cat "$FAKE/server.pid")" 2>/dev/null && echo true || echo false;;
-  logs) [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && echo "falling back to the slow and unoptimized emulation backend"
+  inspect) [[ ! -f "$FAKE/dead" ]] || { echo false; exit 0; }; kill -0 "$(cat "$FAKE/server.pid")" 2>/dev/null && echo true || echo false;;
+  logs) if [[ -f "$FAKE/dead" ]]; then
+          [[ "$(cat "$FAKE/dead")" == other ]] && why="disk is full" || { why="vLLM needs Triton"; echo "cuda.py:1174: UserWarning: Can't initialize NVML"; }
+          echo "Failed to import from vllm._C: ModuleNotFoundError('x')"; echo "(EngineCore pid=177) ERROR 12-23 [core.py:1838] ValueError: $why"
+          for i in $(seq 60); do echo "  File \"later-$i.py\""; done; echo "RuntimeError: Engine core initialization failed. See root cause above."; exit 0; fi
+        [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && echo "falling back to the slow and unoptimized emulation backend"
         k=Marlin; [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && k=Emulation
         printf 'INFO Backends selected for Test:\nINFO   attention |    52 | FLASH_ATTN | a\nINFO   linear    |     1 | ModelOptNvFp4EmbeddingMethod | e\nINFO   linear    |   209 | %s | m\n' "${FAKE_KERNEL-${k}NvFp4LinearKernel}"; exit 0;;
-  rm) [[ -f "$FAKE/server.pid" ]] && kill "$(cat "$FAKE/server.pid")" 2>/dev/null; rm -f "$FAKE/server.pid"; exit 0;;
+  rm) rm -f "$FAKE/dead"; [[ -f "$FAKE/server.pid" ]] && kill "$(cat "$FAKE/server.pid")" 2>/dev/null; rm -f "$FAKE/server.pid"; exit 0;;
   exec) shift 2; shift; a=(); while [[ $# -gt 0 ]]; do case "$1" in
           --result-dir) a+=(--result-dir "$(cat "$FAKE/results-dir")"); shift 2;; *) a+=("$1"); shift;; esac; done
         exec "$VLLM" "${a[@]}" --tokenizer "$FAKE/tok";;

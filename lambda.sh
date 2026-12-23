@@ -240,7 +240,44 @@ until [[ -n "$IP" ]] && rsh true 2>/dev/null; do
   IP=$(jq -r 'select(.data.status=="active")|.data.ip // empty' <<<"$INFO" 2>/dev/null) || IP=""
 done; echo " $IP"
 
+# On the RENTED machine only, over ssh. A systemd reload there can cut a running container off from the GPU.
+# NVIDIA's documented workaround: let Docker manage cgroups itself.
+# docs.nvidia.com/datacenter/cloud-native/container-toolkit (Troubleshooting)
+# This is here and not in bench.sh, so that bench.sh can never do this on somebody's own computer.
+prevent_gpu_loss() {
+  ssh "${SSHO[@]}" "ubuntu@$IP" bash -s <<'REMOTE'
+main() {
+  F="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"     # the variable is only for the tests
+  if [ -z "${DOCKER_DAEMON_JSON:-}" ] && grep -qi microsoft /proc/version; then echo "This is WSL, not a rented machine."; return 1; fi
+  command -v docker >/dev/null || { echo "Docker isn't installed yet."; return 1; }
+  sudo -n python3 -c '
+import json, os, shutil, sys
+f = sys.argv[1]; key = "native.cgroupdriver="
+text = open(f).read() if os.path.exists(f) else ""
+d = json.loads(text) if text.strip() else {}
+opts = d.get("exec-opts", [])
+if not isinstance(opts, list): sys.exit("exec-opts is not a list")
+d["exec-opts"] = [o for o in opts if not o.startswith(key)] + [key + "cgroupfs"]
+if os.path.exists(f): shutil.copy2(f, f + ".before-vllm-bench")
+os.makedirs(os.path.dirname(f), exist_ok=True)
+with open(f + ".new", "w") as out: out.write(json.dumps(d, indent=4) + "\n")
+os.replace(f + ".new", f)
+' "$F" || { echo "Could not change $F."; return 1; }
+  if ! sudo -n timeout 120 systemctl restart docker; then
+    echo "Docker did not restart. Putting the old settings back."
+    if [ -e "$F.before-vllm-bench" ]; then sudo -n mv "$F.before-vllm-bench" "$F"; else sudo -n rm -f "$F"; fi
+    sudo -n systemctl reset-failed docker; sudo -n timeout 120 systemctl restart docker; return 1
+  fi
+  now=$(sudo -n docker info --format "{{.CgroupDriver}}")
+  [ "$now" = cgroupfs ] || { echo "Docker still reports the cgroup driver as: $now"; return 1; }
+  echo "Docker on the rented machine now uses cgroupfs, so a system reload can't cut off the GPU."
+}
+main </dev/null
+REMOTE
+}
+
 say "4/6 Running the benchmark (safe to lose the connection)"
+prevent_gpu_loss || printf '\033[1;33mWARNING:\033[0m the Docker setting that protects the GPU connection was not applied. Carrying on without it.\n'
 rsh mkdir -p vllm-bench
 scp -q "${SSHO[@]}" "$HERE/bench.sh" "$HERE/summarize.py" "ubuntu@$IP:vllm-bench/"
 ARGS=(--label "$LABEL" --price "$PRICE" --out out --max-minutes "$MAX_MIN")

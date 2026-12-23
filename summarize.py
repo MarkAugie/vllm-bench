@@ -10,6 +10,7 @@ p.add_argument("--gpus", type=int, default=1)
 p.add_argument("--price", type=float, default=0)
 p.add_argument("--wsl", type=int, default=0)
 p.add_argument("--quick", type=int, default=0)
+p.add_argument("--retries", type=int, default=0)
 p.add_argument("--load-seconds", type=int, default=0)
 p.add_argument("--download-seconds", type=int, default=0)
 a = p.parse_args()
@@ -82,7 +83,7 @@ runs.sort(key=lambda r: (r["profile"] != "chat", r["users"]))
 path, kernels = math_path(out / "server.log")
 result = {"schema": 1, "label": a.label, "date": datetime.date.today().isoformat(), "gpu": a.gpu, "gpus": a.gpus,
           "driver": a.driver, "wsl": bool(a.wsl), "model": a.model, "image": a.image, "quick": bool(a.quick),
-          "math_path": path, "math_kernels": kernels,
+          "math_path": path, "math_kernels": kernels, "gpu_lost_retries": a.retries,
           "usd_per_hour": a.price or None, "load_seconds": a.load_seconds, "download_seconds": a.download_seconds,
           "runs": runs}
 (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
@@ -90,6 +91,8 @@ result = {"schema": 1, "label": a.label, "date": datetime.date.today().isoformat
 L = [f"# {a.label}", "", f"{a.gpus}x {a.gpu}, driver {a.driver}{', WSL2' if a.wsl else ''}. Model `{a.model}`. {result['date']}.",
      "", "4-bit math: " + {"native": "native (stored and calculated in 4 bits)", "marlin": "Marlin (stored in 4 bits, calculated in 16)",
                            "emulation": "emulation (slow)"}.get(path, "not known") + (f" ({', '.join(kernels)})." if kernels else ".")]
+if a.retries:
+    L += ["", "The container lost sight of the GPU while starting, so the server was started again in a new container before measuring."]
 if a.quick:
     L += ["", "**Quick check only. Don't publish these numbers.**"]
 L += ["", "| Load | Users | Tokens/s, all | Tokens/s, each | First token (median) | First token (95%) | Memory reserved | Hottest | $ per 1M output tokens | Failed |",

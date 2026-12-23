@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "NVIDIA Container Toolkit CLI version 1.19.1"
