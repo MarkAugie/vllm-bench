@@ -164,12 +164,25 @@ ARGS=(--label "$LABEL" --price "$PRICE" --out out --max-minutes "$MAX_MIN")
 [[ -z "$FS" ]] || ARGS+=(--model-dir "/lambda/nfs/$FS/vllm-models")
 rsh "cd vllm-bench && nohup setsid bash -c 'bash bench.sh \"\$@\"; echo \$? > exit-code' _ $(printf '%q ' "${ARGS[@]}" "${PASS[@]}") > run.log 2>&1 & exit 0"
 SEEN=0 RC=""
+# Print the log lines not shown yet. A line still being written waits for its end, unless called with "all".
+show_log() {
+  local new
+  new=$(rsh "tail -n +$((SEEN + 1)) vllm-bench/run.log && echo x" 2>/dev/null) || return 1
+  new=${new%x}      # the x keeps the last line break, which $( ) would drop
+  if [[ "${1:-}" != all ]]; then
+    [[ "$new" == *$'\n'* ]] || return 0
+    new=${new%$'\n'*}$'\n'
+  fi
+  printf '%s' "$new"; SEEN=$(( SEEN + $(printf '%s' "$new" | wc -l) ))
+}
 while [[ -z "$RC" ]]; do
   [[ $(date +%s) -lt $(( DEADLINE - 120 )) ]] || { echo "Time limit reached."; break; }
   sleep "$POLL"
-  if NEW=$(rsh "tail -n +$((SEEN + 1)) vllm-bench/run.log" 2>/dev/null) && [[ -n "$NEW" ]]; then echo "$NEW"; SEEN=$(( SEEN + $(wc -l <<<"$NEW") )); fi
+  show_log || true
   RC=$(rsh "cat vllm-bench/exit-code 2>/dev/null || true" 2>/dev/null) || RC=""
 done
+# What was written after the last look, such as the error that stopped it.
+for _ in 1 2 3; do show_log all && break; sleep "$POLL"; done
 
 say "5/6 Copying the results home"
 for _ in 1 2 3 4 5; do fetch && break; echo "copy failed, trying again"; sleep "$POLL"; done

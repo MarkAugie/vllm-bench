@@ -104,7 +104,8 @@ if [[ "${DRIVER%%.*}" -lt 580 ]]; then
 fi
 [[ -z "${HF_TOKEN:-}" ]] || ENVS+=(-e HF_TOKEN)     # by name only, so it isn't in the process list
 
-mkdir -p "$MODEL_DIR"; MODEL_DIR="$(cd "$MODEL_DIR" && pwd)"
+mkdir -p "$MODEL_DIR" || die "Can't create the model folder $MODEL_DIR"
+MODEL_DIR="$(cd "$MODEL_DIR" && pwd)"
 SLUG=$(printf '%s' "$LABEL" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//')
 OUT="${OUT:-$HERE/results/$(date +%Y%m%d-%H%M)-$SLUG}"
 mkdir -p "$OUT/raw"; OUT="$(cd "$OUT" && pwd)"
