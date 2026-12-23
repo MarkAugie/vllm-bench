@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 q="$*"
 case "$q" in
-  *index,memory.used*) while :; do echo "0, 30000, 61, 250.5, 98"; sleep 1; done;;
+  *index,memory.used*) while :; do echo "0, 30000, 61, ${FAKE_POWER:-250.5}, 98"; sleep 1; done;;
   *memory.used*) echo "${FAKE_USED:-12}";;
   *driver_version*) echo "${FAKE_DRIVER:-580.95.05}";;
   *=name*) echo "${FAKE_GPU:-NVIDIA A100-SXM4-40GB}";;

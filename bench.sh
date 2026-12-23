@@ -70,9 +70,9 @@ MAX_USERS=$(printf '%s\n' "${USERS[@]}" | sort -n | tail -1)
 say "1/5 Checking the machine"
 command -v nvidia-smi >/dev/null || die "nvidia-smi not found: no NVIDIA driver here."
 command -v python3 >/dev/null || die "python3 not found."
-GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
+GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | sed -n 1p)   # not head: it closes the pipe early
 GPU_COUNT=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
-DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
+DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | sed -n 1p)
 USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
 GPUS="${GPUS:-$GPU_COUNT}"
 [[ "$GPUS" =~ ^[1-9][0-9]*$ && "$GPUS" -le "$GPU_COUNT" ]] || die "--gpus $GPUS, but this machine has $GPU_COUNT"
@@ -113,7 +113,7 @@ mkdir -p "$OUT/raw"; OUT="$(cd "$OUT" && pwd)"
 # ---------- always clean up ----------
 SAMPLER="" ; TIMER="" ; MAIN=$$
 cleanup() {
-  local rc=$?; trap - EXIT; set +e
+  local rc=$?; trap - EXIT; trap '' PIPE; set +e      # a closed pipe must not stop the cleanup
   [[ -z "$SAMPLER" ]] || kill "$SAMPLER" 2>/dev/null
   [[ -z "$TIMER" ]] || pkill -P "$TIMER" 2>/dev/null
   [[ -z "$TIMER" ]] || kill "$TIMER" 2>/dev/null
@@ -126,6 +126,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'echo "Stopping..."; exit 130' INT TERM
+trap 'exit 141' PIPE
 # Bash waits for the current command before it obeys a signal, so the timer also removes the container.
 ( sleep $((MAX_MIN * ${MINUTE:-60})); echo "Time limit of ${MAX_MIN} minutes reached."; kill -TERM "$MAIN"
   "${DOCKER[@]}" rm -f "$NAME" >/dev/null 2>&1 ) & TIMER=$!
@@ -163,12 +164,14 @@ start_server() {
 }
 say "4/5 Starting the server"
 start_server
+# (Flag and log text checked in the vLLM source inside this image, 2026-12-23.)
 # Cards older than Blackwell have no 4-bit float hardware. vLLM should pick its fast "Marlin"
 # code for them; if it picked the very slow emulation instead, restart with Marlin forced.
 if [[ "$("${DOCKER[@]}" logs "$NAME" 2>&1)" == *"unoptimized emulation"* ]]; then
   echo "vLLM chose the slow emulation path. Restarting with Marlin."
   start_server --linear-backend marlin
 fi
+"${DOCKER[@]}" logs "$NAME" > "$OUT/server.log" 2>&1   # summarize.py reads from it how the 4-bit math was done
 
 # ---------- 4. measure ----------
 say "5/5 Measuring"

@@ -17,22 +17,47 @@ out = pathlib.Path(a.folder)
 
 
 def gpu_stats(path):
-    """Peak memory (all cards added up), hottest card, average total power."""
+    """Memory in use (all cards added up), hottest card, average total power. Each value stands on its own:
+    a card that doesn't report its power still gives memory and temperature."""
     cards = {}
     if path.exists():
         for row in csv.reader(path.open()):
-            try:
-                i, mem, temp, watts, _util = [x.strip() for x in row]
-                c = cards.setdefault(i, {"mem": [], "temp": [], "w": []})
-                c["mem"].append(float(mem)); c["temp"].append(float(temp)); c["w"].append(float(watts))
-            except ValueError:      # half-written last line, or [N/A] on some cards
+            if len(row) != 5:       # half-written last line
                 continue
-    if not any(c["w"] for c in cards.values()):
-        return {}
-    cards = [c for c in cards.values() if c["w"]]
-    return {"peak_mem_gb": round(sum(max(c["mem"]) for c in cards) / 1024, 1),
-            "max_temp_c": max(max(c["temp"]) for c in cards),
-            "avg_watts": round(sum(sum(c["w"]) / len(c["w"]) for c in cards))}
+            card = cards.setdefault(row[0].strip(), {"mem": [], "temp": [], "w": []})
+            for key, text in zip(("mem", "temp", "w"), row[1:4]):
+                try:
+                    card[key].append(float(text))
+                except ValueError:  # [N/A] on some cards
+                    pass
+    cards, stats = list(cards.values()), {}
+    # a total only counts if every card reported
+    if cards and all(c["mem"] for c in cards):
+        stats["peak_mem_gb"] = round(sum(max(c["mem"]) for c in cards) / 1024, 1)
+    if any(c["temp"] for c in cards):
+        stats["max_temp_c"] = max(max(c["temp"]) for c in cards if c["temp"])
+    if cards and all(c["w"] for c in cards):
+        stats["avg_watts"] = round(sum(sum(c["w"]) / len(c["w"]) for c in cards))
+    return stats
+
+
+# vLLM kernels that calculate in 4 bits on the card itself. From the source of vLLM 0.35.0 and of the image in
+# bench.sh. The "W4A16" ones are left out on purpose: they store 4 bits but calculate in 16.
+NATIVE = {"FlashInferCuteDslNvFp4LinearKernel", "FlashInferCutlassNvFp4LinearKernel", "FlashInferB12xNvFp4LinearKernel",
+          "CutlassNvFp4LinearKernel", "FlashInferTrtllmNvFp4LinearKernel", "FlashInferCudnnNvFp4LinearKernel",
+          "B12xNvFp4LinearKernel", "TorchNvFp4LinearKernel"}
+
+
+def math_path(log):
+    """How the 4-bit layers were calculated, from the "Backends selected" table in vLLM's own log.
+    Returns (path, kernel names). The path is None when the log doesn't settle it. Never a guess."""
+    text = log.read_text(errors="replace") if log.exists() else ""
+    kernels = sorted(set(re.findall(r"linear\s*\|\s*\d+\s*\|\s*(\w*NvFp4\w*Kernel)\b", text.rpartition("Backends selected")[2])))
+    if not kernels:
+        return None, []
+    if all(k in NATIVE for k in kernels):
+        return "native", kernels
+    return {("MarlinNvFp4LinearKernel",): "marlin", ("EmulationNvFp4LinearKernel",): "emulation"}.get(tuple(kernels)), kernels
 
 
 runs = []
@@ -54,16 +79,20 @@ for f in (out / "raw").glob("*.json"):
     runs.append(run)
 runs.sort(key=lambda r: (r["profile"] != "chat", r["users"]))
 
+path, kernels = math_path(out / "server.log")
 result = {"schema": 1, "label": a.label, "date": datetime.date.today().isoformat(), "gpu": a.gpu, "gpus": a.gpus,
           "driver": a.driver, "wsl": bool(a.wsl), "model": a.model, "image": a.image, "quick": bool(a.quick),
+          "math_path": path, "math_kernels": kernels,
           "usd_per_hour": a.price or None, "load_seconds": a.load_seconds, "download_seconds": a.download_seconds,
           "runs": runs}
 (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
 
-L = [f"# {a.label}", "", f"{a.gpus}x {a.gpu}, driver {a.driver}{', WSL2' if a.wsl else ''}. Model `{a.model}`. {result['date']}."]
+L = [f"# {a.label}", "", f"{a.gpus}x {a.gpu}, driver {a.driver}{', WSL2' if a.wsl else ''}. Model `{a.model}`. {result['date']}.",
+     "", "4-bit math: " + {"native": "native (stored and calculated in 4 bits)", "marlin": "Marlin (stored in 4 bits, calculated in 16)",
+                           "emulation": "emulation (slow)"}.get(path, "not known") + (f" ({', '.join(kernels)})." if kernels else ".")]
 if a.quick:
     L += ["", "**Quick check only. Don't publish these numbers.**"]
-L += ["", "| Load | Users | Tokens/s, all | Tokens/s, each | First token (median) | First token (95%) | Peak memory | Hottest | $ per 1M output tokens | Failed |",
+L += ["", "| Load | Users | Tokens/s, all | Tokens/s, each | First token (median) | First token (95%) | Memory reserved | Hottest | $ per 1M output tokens | Failed |",
       "|---|---|---|---|---|---|---|---|---|---|"]
 for r in runs:
     usd = r.get("usd_per_million_output_tokens")

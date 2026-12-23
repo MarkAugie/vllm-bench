@@ -10,7 +10,9 @@ case "$1" in
          python3 "$TESTS/fake_server.py" 8000 & echo $! > "$FAKE/server.pid"
        else echo /model; fi;;
   inspect) kill -0 "$(cat "$FAKE/server.pid")" 2>/dev/null && echo true || echo false;;
-  logs) [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && echo "falling back to the slow and unoptimized emulation backend"; exit 0;;
+  logs) [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && echo "falling back to the slow and unoptimized emulation backend"
+        k=Marlin; [[ -f "$FAKE/slow" && ! -f "$FAKE/marlin" ]] && k=Emulation
+        printf 'INFO Backends selected for Test:\nINFO   attention |    52 | FLASH_ATTN | a\nINFO   linear    |     1 | ModelOptNvFp4EmbeddingMethod | e\nINFO   linear    |   209 | %s | m\n' "${FAKE_KERNEL-${k}NvFp4LinearKernel}"; exit 0;;
   rm) [[ -f "$FAKE/server.pid" ]] && kill "$(cat "$FAKE/server.pid")" 2>/dev/null; rm -f "$FAKE/server.pid"; exit 0;;
   exec) shift 2; shift; a=(); while [[ $# -gt 0 ]]; do case "$1" in
           --result-dir) a+=(--result-dir "$(cat "$FAKE/results-dir")"); shift 2;; *) a+=("$1"); shift;; esac; done

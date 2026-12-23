@@ -2,7 +2,7 @@
 
 How does one GPU hold up when 1, 10, 25 or 50 people (or AI agents) use the same model at once?
 
-These scripts serve a 30B model with [vLLM](https://vllm.ai), measure it, and clean up after themselves. The same model file and settings run on a rented data center GPU and on a home graphics card, so the numbers can be compared.
+These scripts serve a 30B model with [vLLM](https://vllm.ai), measure it, and clean up after themselves. The same model file and settings are used on every machine, rented or at home, so the numbers can be compared. That makes it a test of the same file on every card, not of each card at its best.
 
 Results: **[augielab.dev/vllm](https://augielab.dev/vllm/)**
 
@@ -32,9 +32,10 @@ One command does the whole job: shows the price and asks, rents the machine, ins
 
 ### So a forgotten machine doesn't eat your credits
 
-- It terminates on success, on failure, on Ctrl-C and at the time limit (`--max-minutes`, default 120).
-- A separate timer on your computer terminates it 5 minutes after the limit, even if the main script died.
-- If it can't confirm the machine stopped, it says so in red.
+- It terminates on success, on failure, on Ctrl-C, at the time limit (`--max-minutes`, default 120), and when the output is piped to a program that quits.
+- A separate timer on your computer starts before the machine is rented. It finds the machine by its unique name and terminates it 5 minutes after the limit, even if the main script died.
+- If Lambda's answer to the launch is lost or makes no sense, it looks for that name for 2 minutes and terminates what it finds.
+- It says "Terminated" only if Lambda showed that machine on your account and it is now terminating or gone. If it can't confirm that, it says so in red.
 - `sudo shutdown` on the machine does **not** stop billing. Only terminating does.
 - **Not covered:** your own computer turning off or losing its connection. Keep it awake, and check `./lambda.sh status` afterwards.
 - Your API key stays on your computer.
@@ -50,13 +51,16 @@ Make a filesystem in the Lambda console, then add `--filesystem NAME`. The model
 | chat | 1,000 tokens | 250 | a person asking questions |
 | agent | 8,000 tokens, 6,000 of them the same for all | 400 | an AI agent carrying its instructions and tools |
 
-For each number of users: total tokens per second, tokens per second for each user, time to the first token (median and 95%), GPU memory, temperature, power, and dollars per million output tokens on rented machines.
+For each number of users: total tokens per second, tokens per second for each user, time to the first token (median and 95%), GPU memory reserved, temperature, power, and dollars per million output tokens on rented machines.
+
+- **Memory reserved** is what vLLM claims for itself: about 90% of the card, whatever the load. It isn't what the model needs.
+- **Cost** is the hourly price divided by the tokens written, as if the machine were this busy the whole hour. Tokens read are not counted separately. Starting up, downloads, idle time and tax are left out.
 
 It uses vLLM's own benchmark tool (`vllm bench serve`). Every request writes its full length, every run uses new random prompts, and there are 4 requests per user (at least 8).
 
 ## Good to know
 
-- **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, 17.4 GB. NVFP4 is a 4-bit format that only NVIDIA's Blackwell cards (RTX 50 series, B200) calculate with directly. On older cards vLLM keeps the weights in 4 bits and does the math in 16 bits. That path is reported working on RTX 3090s, but neither Meta nor vLLM lists the A100 as supported.
+- **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, 17.4 GB. NVFP4 is a 4-bit format that only NVIDIA's Blackwell cards (RTX 50 series, B200) calculate with directly. On older cards vLLM keeps the weights in 4 bits and does the math in 16 bits. That path ("Marlin") worked on an A100 and is reported working on RTX 3090s, but Meta lists this file for Blackwell cards only. `result.json` records which path vLLM used: `native`, `marlin`, `emulation`, or `null` if its log doesn't say.
 - **Two smaller cards:** the model is split across all GPUs in the machine. `--gpus 1` uses one.
 - **Not measured:** draft-model speedups (DFlash). Random text makes them look worse than they are.
 - One run per point. Repeat a run before trusting a small difference.

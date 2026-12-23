@@ -10,6 +10,7 @@ KEYFILE="${LAMBDA_KEY_FILE:-$HOME/.config/vllm-bench/lambda.key}"
 STATE="$HOME/.local/state/vllm-bench"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLL="${POLL_SECONDS:-10}"
+SEARCH="${SEARCH_SECONDS:-120}"   # how long to look for a machine that should be on the account
 CONSOLE="https://cloud.lambda.ai/instances"
 
 usage() { cat <<'H'
@@ -35,12 +36,13 @@ say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31mSTOP:\033[0m %s\n' "$*" >&2; exit 1; }
 for c in curl jq ssh scp; do command -v $c >/dev/null || die "$c is missing: sudo apt install curl jq openssh-client"; done
 
-KEY="${LAMBDA_API_KEY:-}"
+KEY="${LAMBDA_API_KEY:-}"; unset LAMBDA_API_KEY   # so ssh, scp and the rest never get it
 load_key() {
   [[ -n "$KEY" ]] || { [[ -r "$KEYFILE" ]] && KEY="$(tr -d '[:space:]' < "$KEYFILE")"; } || true
   [[ -n "$KEY" ]] || die "No API key. Make one in the Lambda console (API keys), then save it in $KEYFILE"
 }
 # api METHOD PATH [JSON]: prints the body. The key goes in through a pipe, so "ps" can't show it.
+# Returns 4 when Lambda clearly said no (HTTP 4xx), 1 when the outcome is unknown.
 api() {
   local method=$1 path=$2 body=${3:-} out code
   for _ in 1 2 3; do
@@ -52,19 +54,55 @@ api() {
     if [[ $path != */launch && ( $code == 429 || $code == 5* || $code == 000 ) ]]; then sleep 3; continue; fi
     break
   done
-  echo "Lambda API: HTTP $code $(jq -r '.error.message // empty' <<<"$out" 2>/dev/null)" >&2; return 1
+  echo "Lambda API: HTTP $code $(jq -r '.error.message // empty' <<<"$out" 2>/dev/null)" >&2
+  if [[ $code == 4?? && $code != 408 ]]; then return 4; fi
+  return 1
 }
-terminate() {   # returns 0 only when Lambda says it is terminating or gone
-  local id=$1 st
-  for _ in 1 2 3 4 5; do
-    api POST /instance-operations/terminate "$(jq -nc --arg i "$id" '{instance_ids:[$i]}')" >/dev/null 2>&1 || true
+valid_id() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ && "$1" != null ]]; }
+# status_of ID: its status, or "absent". Fails when the list itself can't be read.
+status_of() { api GET /instances 2>/dev/null | jq -er --arg i "$1" 'if (.data|type)=="array" then ([.data[]|select(.id==$i)|.status][0] // "absent") else empty end' 2>/dev/null; }
+# id_by_name NAME: the ID, or nothing. Fails when the list itself can't be read.
+id_by_name() { api GET /instances 2>/dev/null | jq -er --arg n "$1" 'if (.data|type)=="array" then ([.data[]|select(.name==$n)|.id|strings][0] // "absent") else empty end' 2>/dev/null; }
+SEEN_ID=""      # an ID that Lambda itself has shown on this account
+# terminate ID: 0 = it was on the account and is now terminating or gone. 1 = still there. 2 = never seen, so nothing is proven.
+terminate() {
+  local id=$1 st out end
+  valid_id "$id" || return 2
+  end=$(( $(date +%s) + SEARCH ))
+  while :; do
+    st=$(status_of "$id") || st=""
+    [[ -z "$st" || "$st" == absent ]] || SEEN_ID=$id
+    out=$(api POST /instance-operations/terminate "$(jq -nc --arg i "$id" '{instance_ids:[$i]}')" 2>/dev/null) || out=""
+    if jq -e --arg i "$id" 'any(.data.terminated_instances[]?; .id==$i)' <<<"$out" >/dev/null 2>&1; then SEEN_ID=$id; fi
     sleep 2
-    if st=$(api GET /instances 2>/dev/null | jq -er --arg i "$id" '[.data[]|select(.id==$i)|.status][0] // "gone"'); then
-      case "$st" in gone|terminating|terminated|preempted) return 0;; esac
-    fi
+    st=$(status_of "$id") || st=""
+    case "$st" in
+      terminating|terminated) SEEN_ID=$id; return 0;;
+      absent) [[ "$SEEN_ID" != "$id" ]] || return 0;;
+      "") ;;
+      *) SEEN_ID=$id;;
+    esac
+    [[ $(date +%s) -lt $end ]] || break
     sleep "$POLL"
   done
-  return 1
+  [[ "$SEEN_ID" == "$id" ]] && return 1
+  return 2
+}
+# find_machine NAME: look for it for a while, because a new machine can be slow to appear.
+# Sets FOUND. Returns 0 = found, 1 = the list was readable and it never showed up, 2 = can't tell.
+find_machine() {
+  local got end readable=0
+  FOUND=""; end=$(( $(date +%s) + SEARCH ))
+  while :; do
+    if got=$(id_by_name "$1"); then
+      readable=1
+      if valid_id "$got" && [[ "$got" != absent ]]; then FOUND=$got; SEEN_ID=$got; return 0; fi
+    else readable=0; fi
+    [[ $(date +%s) -lt $end ]] || break
+    sleep "$POLL"
+  done
+  [[ $readable == 1 ]] && return 1
+  return 2
 }
 
 CMD="${1:-}"; [[ $# -eq 0 ]] || shift
@@ -72,9 +110,14 @@ case "$CMD" in
   list) load_key; api GET /instance-types | jq -r '.data | to_entries | map(.value) | sort_by(.instance_type.price_cents_per_hour)[]
           | [.instance_type.name, "$\(.instance_type.price_cents_per_hour/100)/h", (.regions_with_capacity_available|map(.name)|join(" ")|if .=="" then "(none free)" else . end)] | @tsv' | column -t -s $'\t'; exit;;
   status) load_key; api GET /instances | jq -r 'if (.data|length)==0 then "Nothing is running." else .data[]|[.id,.name//"-",.instance_type.name,.status,.ip//"-"]|@tsv end'; exit;;
-  terminate) load_key; [[ -n "${1:-}" ]] || die "which one? see ./lambda.sh status"; terminate "$1" && echo "Terminated." || die "Not confirmed. Check $CONSOLE"; exit;;
-  _watchdog) # second line of defence: separate process, ends the instance even if the main script dies
-    KEY="$(cat)"; sleep "$2"; terminate "$1" && echo "watchdog: $1 terminated" || echo "watchdog: could NOT terminate $1"; exit;;
+  terminate) load_key; [[ -n "${1:-}" ]] || die "which one? see ./lambda.sh status"; if terminate "$1"; then echo "Terminated."; else die "Not confirmed: $1 is still there, or was never seen on this account. Check $CONSOLE"; fi; exit;;
+  _watchdog) # second line of defence: separate process, ends the machine even if the main script dies.
+    # It starts before the launch, so it knows the machine by its unique name.
+    KEY="$(cat)"; sleep "$2"
+    if find_machine "$1"; then
+      if terminate "$FOUND"; then echo "watchdog: $1 ($FOUND) terminated"; else echo "watchdog: could NOT terminate $1 ($FOUND)"; fi
+    else echo "watchdog: no machine called $1 found"; fi
+    exit;;
   run) ;;
   -h|--help|"") usage; exit;;
   *) usage; die "unknown command $CMD";;
@@ -104,7 +147,7 @@ fi
 FREE=$(jq -r '.regions_with_capacity_available[]|[.name,.description]|@tsv' <<<"$INFO")
 [[ -n "$FREE" ]] || die "No $TYPE is free anywhere right now. Try ./lambda.sh list"
 if [[ -n "$REGION" ]]; then [[ $'\n'"$(cut -f1 <<<"$FREE")"$'\n' == *$'\n'"$REGION"$'\n'* ]] || die "No $TYPE free in $REGION. Free now: $(cut -f1 <<<"$FREE" | xargs)"
-else REGION=$( (grep -i california <<<"$FREE" || true; echo "$FREE") | head -1 | cut -f1); fi
+else REGION=$(grep -i california <<<"$FREE" || true); REGION="${REGION:-$FREE}"; REGION="${REGION%%$'\n'*}"; REGION="${REGION%%$'\t'*}"; fi
 if [[ -z "$SSHKEY" ]]; then
   KEYS=$(api GET /ssh-keys | jq -r '.data[].name'); [[ $(grep -c . <<<"$KEYS") -eq 1 ]] || die "Say which SSH key with --ssh-key. You have: $(xargs <<<"$KEYS")"
   SSHKEY=$KEYS
@@ -113,7 +156,7 @@ LABEL="${LABEL:-Lambda $(jq -r '.instance_type.description // .instance_type.nam
 printf '%s in %s at $%s/hour.  Most this can cost (%s minutes): $%s plus tax\n' "$TYPE" "$REGION" "$PRICE" "$MAX_MIN" "$(jq -n "($CENTS*$MAX_MIN/60|ceil)/100")"
 if [[ "${ASSUME_YES:-}" != 1 ]]; then read -rp "Type yes to rent it: " a; [[ "$a" == yes ]] || die "Nothing rented."; fi
 
-STAMP=$(date +%Y%m%d-%H%M%S); NAME="vllm-bench-$STAMP"; ID="" IP="" DOG=""
+STAMP=$(date +%Y%m%d-%H%M%S); NAME="vllm-bench-$STAMP"; ID="" IP="" DOG="" LAUNCHED=0 REFUSED=0
 mkdir -p "$STATE"; chmod 700 "$STATE"
 SLUG=$(printf '%s' "$LABEL" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//')
 OUT="$HERE/results/$STAMP-$SLUG"
@@ -122,39 +165,61 @@ SSHO=(-o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$STATE/hosts-$S
 rsh() { ssh "${SSHO[@]}" "ubuntu@$IP" "$@" </dev/null; }
 fetch() { mkdir -p "$OUT"; scp -q -r "${SSHO[@]}" "ubuntu@$IP:vllm-bench/out/." "$OUT/" </dev/null; }
 
+stop_watchdog() { [[ -z "$DOG" ]] || { pkill -P "$DOG"; kill "$DOG"; } 2>/dev/null; DOG=""; }
+warn_billing() {   # the watchdog is left running on purpose
+  printf '\n\033[1;31mCOULD NOT CONFIRM IT STOPPED. %s It may still be billing.\nLook for %s and terminate it by hand: %s\033[0m\n' "$1" "$NAME" "$CONSOLE"
+  [[ -z "$DOG" ]] || echo "The separate timer keeps running and will try again."
+}
 finish() {
-  local rc=$?; trap - EXIT; trap '' INT TERM; set +e
-  if [[ -z "$ID" ]]; then   # launch answer lost? look for our unique name
-    ID=$(api GET /instances 2>/dev/null | jq -r --arg n "$NAME" '[.data[]|select(.name==$n)|.id][0] // empty')
+  local rc=$? found; trap - EXIT; trap '' INT TERM HUP PIPE; set +e
+  # Nobody reading our output any more (a closed pipe)? Clean up all the same, and keep the ending in a file.
+  if ! printf '\n' 2>/dev/null; then
+    echo "Output closed. Cleaning up; the ending is in $STATE/ending-$STAMP.log" 2>/dev/null >&2
+    exec > "$STATE/ending-$STAMP.log" 2>&1; [[ $rc -ne 0 ]] || rc=1
   fi
+  if [[ $LAUNCHED -eq 1 && -z "$ID" ]]; then
+    echo "No usable answer to the launch. Looking for $NAME on the account for up to $SEARCH seconds..."
+    find_machine "$NAME"; found=$?
+    if [[ $found -eq 0 ]]; then ID=$FOUND; echo "Found it: $ID"
+    elif [[ $found -eq 1 && $REFUSED -eq 1 ]]; then echo "Lambda refused the launch and no such machine appeared. Nothing was rented."; stop_watchdog
+    else warn_billing "The launch answer was lost or unclear, and the machine hasn't shown up."; fi
+    [[ $rc -ne 0 ]] || rc=1
+  elif [[ $LAUNCHED -eq 0 ]]; then stop_watchdog; fi
   if [[ -n "$ID" ]]; then
     if [[ -n "$IP" && ! -s "$OUT/result.json" ]]; then for _ in 1 2 3; do fetch 2>/dev/null && break; sleep "$POLL"; done; fi
     say "6/6 Terminating $ID"
     if terminate "$ID"; then
-      echo "Terminated. Billing has stopped."
-      [[ -z "$DOG" ]] || { pkill -P "$DOG"; kill "$DOG"; } 2>/dev/null
-    else
-      printf '\n\033[1;31mCOULD NOT CONFIRM IT STOPPED. It may still be billing.\nTerminate it by hand: %s\033[0m\n' "$CONSOLE"; rc=1
-    fi
+      echo "Terminated. Billing has stopped."; stop_watchdog
+    else warn_billing "Machine $ID."; rc=1; fi
   fi
   if [[ -s "$OUT/result.json" ]]; then echo "Results: $OUT"; cat "$OUT/summary.md"; else echo "No results came back."; [[ $rc -ne 0 ]] || rc=1; fi
   exit $rc
 }
 trap finish EXIT
-trap 'echo; echo "Stopping early..."; exit 130' INT TERM
+trap 'echo; echo "Stopping early..."; exit 130' INT TERM HUP
+trap 'exit 141' PIPE
 
 say "2/6 Renting it"
-ID=$(api POST /instance-operations/launch "$(jq -nc --arg r "$REGION" --arg t "$TYPE" --arg k "$SSHKEY" --arg n "$NAME" --arg f "$FS" \
-  '{region_name:$r,instance_type_name:$t,ssh_key_names:[$k],name:$n,quantity:1,file_system_names:(if $f=="" then [] else [$f] end)}')" | jq -er '.data.instance_ids[0]') || die "The launch failed."
+# The timer starts first, so no machine can exist without it.
 START=$(date +%s); DEADLINE=$(( START + MAX_MIN * 60 ))
-nohup setsid "$HERE/lambda.sh" _watchdog "$ID" "$(( MAX_MIN * 60 + 300 ))" < <(printf %s "$KEY") > "$STATE/watchdog-$STAMP.log" 2>&1 & DOG=$!
+nohup setsid "$HERE/lambda.sh" _watchdog "$NAME" "$(( MAX_MIN * 60 + 300 ))" < <(printf %s "$KEY") > "$STATE/watchdog-$STAMP.log" 2>&1 & DOG=$!
+sleep 0.3; kill -0 "$DOG" 2>/dev/null || die "The safety timer didn't start, so nothing was rented. See $STATE/watchdog-$STAMP.log"
+LAUNCHED=1 LRC=0
+ANSWER=$(api POST /instance-operations/launch "$(jq -nc --arg r "$REGION" --arg t "$TYPE" --arg k "$SSHKEY" --arg n "$NAME" --arg f "$FS" \
+  '{region_name:$r,instance_type_name:$t,ssh_key_names:[$k],name:$n,quantity:1,file_system_names:(if $f=="" then [] else [$f] end)}')") || LRC=$?
+[[ $LRC -ne 4 ]] || REFUSED=1
+NEW_ID=$(jq -r '.data.instance_ids[0] | strings' <<<"$ANSWER" 2>/dev/null) || NEW_ID=""
+valid_id "$NEW_ID" || die "The launch failed, or its answer had no usable machine ID."
+ID=$NEW_ID
 echo "Instance $ID. A separate timer will also terminate it, 5 minutes after the limit."
 
 say "3/6 Waiting for it to start (usually 3 to 15 minutes)"
 until [[ -n "$IP" ]] && rsh true 2>/dev/null; do
   [[ $(date +%s) -lt $DEADLINE ]] || die "It never became reachable by SSH."
   sleep "$POLL"; printf '.'
-  IP=$(api GET "/instances/$ID" 2>/dev/null | jq -r 'select(.data.status=="active")|.data.ip // empty') || IP=""
+  INFO=$(api GET "/instances/$ID" 2>/dev/null) || INFO=""
+  [[ "$(jq -r '.data.id // empty' <<<"$INFO" 2>/dev/null)" != "$ID" ]] || SEEN_ID=$ID
+  IP=$(jq -r 'select(.data.status=="active")|.data.ip // empty' <<<"$INFO" 2>/dev/null) || IP=""
 done; echo " $IP"
 
 say "4/6 Running the benchmark (safe to lose the connection)"

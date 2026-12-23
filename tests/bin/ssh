@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+[[ -z "${LAMBDA_API_KEY:-}" ]] || touch "$FAKE/key-in-env"
 while [[ $1 != ubuntu@* ]]; do shift; done; shift
 [[ -f "$FAKE/ssh-down" ]] && exit 255
 mkdir -p "$FAKE/remote"; cd "$FAKE/remote" && exec bash -c "$*"

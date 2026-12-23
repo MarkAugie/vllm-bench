@@ -5,7 +5,7 @@ set -uo pipefail
 export TESTS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$TESTS")"; export VLLM="${VLLM:-$(command -v vllm)}"
 [[ -x "$VLLM" ]] || { echo "set VLLM to the vllm program"; exit 1; }
-export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1
+export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10
 WORK="$(mktemp -d)"; cp "$ROOT"/*.sh "$ROOT"/summarize.py "$WORK/"; cd "$WORK"
 trap 'kill $(jobs -p) 2>/dev/null; docker rm -f x' EXIT
 "$(dirname "$(readlink -f "$VLLM")")/python3" - "$FAKE/tok" <<'PY' || exit 1
@@ -19,7 +19,7 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,ssh-down} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,ssh-down,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
@@ -27,6 +27,11 @@ ok "bench.sh finishes"                      '[[ $rc == 0 ]] || { tail -20 a.log;
 ok "four runs, none failed, no zeros"       'jq -e "(.runs|length)==4 and all(.runs[]; .failed==0 and .tokens_per_s>0 and .ttft_ms_p95>0 and .usd_per_million_output_tokens>0 and .peak_mem_gb==29.3)" $R/result.json'
 ok "each run used different prompts"        '[[ $(grep -o -- "--seed [0-9]*" "$FAKE/docker.log" | sort -u | wc -l) == 4 ]]'
 ok "server is removed at the end"           '[[ ! -f "$FAKE/server.pid" ]]'
+ok "math path: Marlin, from the server log" 'jq -e ".math_path==\"marlin\" and .math_kernels==[\"MarlinNvFp4LinearKernel\"]" $R/result.json'
+path() { rm -rf p; mkdir -p p/raw; cp "$R"/raw/* p/raw/; FAKE_KERNEL=$1 docker logs x > p/server.log; python3 summarize.py p; [[ "$(jq -r .math_path p/result.json)" == "$2" ]]; }
+ok "math path: native, emulation, unknown"  'path CutlassNvFp4LinearKernel native && path EmulationNvFp4LinearKernel emulation && path FlashInferCuteDslNvFp4W4A16LinearKernel null && path "" null'
+reset; FAKE_POWER="[N/A]" ./bench.sh --quick --profile chat 1 > a.log 2>&1
+ok "no power reading: memory and heat stay" 'jq -e ".runs[0]|.peak_mem_gb==29.3 and .max_temp_c==61 and (has(\"avg_watts\")|not)" results/*/result.json'
 
 reset; touch "$FAKE/slow"; ./bench.sh --quick --profile chat 1 > a.log 2>&1
 ok "slow path: restarts with Marlin"        '[[ -f "$FAKE/marlin" ]] && grep -q "Done. Results" a.log'
@@ -42,14 +47,35 @@ ok "lambda.sh: whole job works"             '[[ $rc == 0 ]] || { tail -30 a.log;
 ok "results came home, with the price"      'jq -e ".usd_per_hour==1.99 and (.runs|length)==4" results/*/result.json'
 ok "picked California"                      'grep launch "$FAKE/api.log" | grep -q us-west-2'
 ok "instance terminated"                    gone
-ok "watchdog stopped afterwards"            '! pgrep -f "_watchdog i1"'
+dogs() { pgrep -f "^bash $WORK/lambda.sh _watchdog"; }     # only our own, never one guarding a real machine
+ok "watchdog stopped afterwards"            '! dogs'
+ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
 reset; ./lambda.sh run --filesystem models --quick --profile chat 1 > a.log 2>&1
 ok "filesystem: right region and folder"    'grep launch "$FAKE/api.log" | grep -q "us-east-1.*models" && grep -q /lambda/nfs/models "$FAKE/docker.log" || grep -q "/lambda" a.log'
 reset; touch "$FAKE/lose-launch"; ./lambda.sh run --quick 1 > a.log 2>&1; ok "launch answer lost: found by name and terminated" 'gone && [[ $(grep -c "/launch" "$FAKE/api.log") == 1 ]] || { tail -8 a.log; grep -n launch "$FAKE/api.log"; false; }'
+ok "launch answer lost: watchdog stopped"   '! dogs'
+reset; touch "$FAKE"/{lose-launch,slow-list}; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?; rm -f "$FAKE/slow-list"
+ok "answer lost, slow to appear: found, terminated" '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Found it: i1" a.log && grep -q "Billing has stopped" a.log'
+for odd in '{"data":{"instance_ids":[null]}}' '{"data":{"instance_ids":["null"]}}' '{"data":{"instance_ids":[]}}' '{"data":{"instance_ids":[""]}}' '{}'; do
+  reset; echo "$odd" > "$FAKE/odd-launch"; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
+  ok "odd launch answer $odd: terminated"   '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Terminating i1" a.log'
+done
+drop() { rm -f "$FAKE/hidden"; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }
+reset; touch "$FAKE"/{lose-launch,hidden}; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
+ok "answer lost, never appears: red warning, watchdog stays" '[[ $rc != 0 ]] && dogs >/dev/null && grep -q "may still be billing" a.log && ! grep -q "Terminated" a.log'; drop
+reset; touch "$FAKE"/{hidden,ssh-down}; ./lambda.sh run --quick 1 > a.log 2>&1 & p=$!; sleep 4; kill -TERM $p; wait $p
+ok "ID never seen on the account: not called terminated" 'dogs >/dev/null && grep -q "may still be billing" a.log && ! grep -q "Billing has stopped" a.log'; drop
+reset; touch "$FAKE/refuse-launch"; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
+ok "launch refused: says nothing was rented" '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Nothing was rented" a.log'
+reset; touch "$FAKE/ssh-down"; ./lambda.sh run --quick 1 > a.log 2>&1 & p=$!; sleep 4; d=$(dogs); kill -9 $p; wait $p 2>/dev/null
+n=$(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq -r '.data[0].name'); printf test-key | ./lambda.sh _watchdog "$n" 0 > w.log 2>&1
+ok "main script killed: watchdog finds it by name" '[[ -n "$d" ]] && gone && grep -q "(i1) terminated" w.log'; drop
+reset; ./lambda.sh run --quick --profile chat 1 2>/dev/null | head -4 > a.log
+ok "output piped to a program that quits: still terminated" 'gone && ! dogs && grep -q "Billing has stopped" "$HOME"/.local/state/vllm-bench/ending-*.log'
 reset; FAKE_USED=9999 ./lambda.sh run 1 > a.log 2>&1;   ok "benchmark fails: still terminated"   '[[ $? != 0 ]] && gone'
 reset; ./lambda.sh run 1 10 > a.log 2>&1 & p=$!; sleep 14; kill -TERM $p; wait $p; ok "stopped half way: still terminated" gone
 for d in /proc/[0-9]*; do [[ "$(readlink "$d/cwd" 2>/dev/null)" == "$FAKE/remote"* ]] && kill "${d#/proc/}" 2>/dev/null; done; docker rm -f x; sleep 2   # only our own leftovers
 reset; touch "$FAKE/stuck"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; ok "terminate not confirmed: says so loudly" '[[ $? != 0 ]] && grep -q "COULD NOT CONFIRM" a.log || { cat a.log; false; }'
-pkill -f "_watchdog i1"; rm -f "$FAKE/stuck"
+pkill -f "^bash $WORK/lambda.sh _watchdog"; rm -f "$FAKE/stuck"
 [[ $bad == 0 ]] && echo "ALL PASSED" || echo "SOMETHING FAILED"; exit $bad
