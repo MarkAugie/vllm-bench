@@ -64,7 +64,9 @@ status_of() { api GET /instances 2>/dev/null | jq -er --arg i "$1" 'if (.data|ty
 # id_by_name NAME: the ID, or nothing. Fails when the list itself can't be read.
 id_by_name() { api GET /instances 2>/dev/null | jq -er --arg n "$1" 'if (.data|type)=="array" then ([.data[]|select(.name==$n)|.id|strings][0] // "absent") else empty end' 2>/dev/null; }
 SEEN_ID=""      # an ID that Lambda itself has shown on this account
-# terminate ID: 0 = it was on the account and is now terminating or gone. 1 = still there. 2 = never seen, so nothing is proven.
+ENDED_ID=""     # an ID whose terminate call Lambda answered with 200
+# terminate ID: 0 = it was on the account and is now terminating or gone. 1 = not proven. 2 = never seen, so nothing is proven.
+# Missing from the list counts as gone only after a terminate call that Lambda accepted.
 terminate() {
   local id=$1 st out end
   valid_id "$id" || return 2
@@ -72,13 +74,13 @@ terminate() {
   while :; do
     st=$(status_of "$id") || st=""
     [[ -z "$st" || "$st" == absent ]] || SEEN_ID=$id
-    out=$(api POST /instance-operations/terminate "$(jq -nc --arg i "$id" '{instance_ids:[$i]}')" 2>/dev/null) || out=""
+    if out=$(api POST /instance-operations/terminate "$(jq -nc --arg i "$id" '{instance_ids:[$i]}')" 2>/dev/null); then ENDED_ID=$id; else out=""; fi
     if jq -e --arg i "$id" 'any(.data.terminated_instances[]?; .id==$i)' <<<"$out" >/dev/null 2>&1; then SEEN_ID=$id; fi
     sleep 2
     st=$(status_of "$id") || st=""
     case "$st" in
       terminating|terminated) SEEN_ID=$id; return 0;;
-      absent) [[ "$SEEN_ID" != "$id" ]] || return 0;;
+      absent) [[ "$SEEN_ID" != "$id" || "$ENDED_ID" != "$id" ]] || return 0;;
       "") ;;
       *) SEEN_ID=$id;;
     esac
@@ -113,11 +115,27 @@ case "$CMD" in
   terminate) load_key; [[ -n "${1:-}" ]] || die "which one? see ./lambda.sh status"; if terminate "$1"; then echo "Terminated."; else die "Not confirmed: $1 is still there, or was never seen on this account. Check $CONSOLE"; fi; exit;;
   _watchdog) # second line of defence: separate process, ends the machine even if the main script dies.
     # It starts before the launch, so it knows the machine by its unique name.
+    # It tries every minute until Lambda confirms, for up to a day. It gives up early only if the list
+    # can be read and the machine has been missing from it for 10 minutes in a row.
     KEY="$(cat)"; sleep "$2"
-    if find_machine "$1"; then
-      if terminate "$FOUND"; then echo "watchdog: $1 ($FOUND) terminated"; else echo "watchdog: could NOT terminate $1 ($FOUND)"; fi
-    else echo "watchdog: no machine called $1 found"; fi
-    exit;;
+    note() { echo "$(date '+%F %T') watchdog: $*"; }
+    EVERY="${WATCH_EVERY:-60}" MISSING_FOR="${WATCH_MISSING:-600}" GIVE_UP=$(( $(date +%s) + ${WATCH_FOR:-86400} ))
+    SEARCH=0 LAST="" MISSING_SINCE=""      # SEARCH=0: terminate makes one try, the loop is here
+    while [[ $(date +%s) -lt $GIVE_UP ]]; do
+      if ! GOT=$(id_by_name "$1"); then note "couldn't read the list, trying again"; MISSING_SINCE=""
+      elif valid_id "$GOT" && [[ "$GOT" != absent ]]; then
+        LAST=$GOT SEEN_ID=$GOT MISSING_SINCE=""
+        if terminate "$GOT"; then note "$1 ($GOT) terminated"; exit 0; fi
+        note "$1 ($GOT) not confirmed as terminated, trying again"
+      elif [[ -n "$LAST" && "$ENDED_ID" == "$LAST" ]]; then note "$1 ($LAST) terminated"; exit 0
+      else
+        MISSING_SINCE="${MISSING_SINCE:-$(date +%s)}"
+        if [[ $(( $(date +%s) - MISSING_SINCE )) -ge $MISSING_FOR ]]; then note "no machine called $1 on the account for $MISSING_FOR seconds, stopping"; exit 0; fi
+        note "no machine called $1 in the list, looking again"
+      fi
+      sleep "$EVERY"
+    done
+    note "gave up. $1 may still be billing: $CONSOLE"; exit 1;;
   run) ;;
   -h|--help|"") usage; exit;;
   *) usage; die "unknown command $CMD";;
@@ -168,7 +186,7 @@ fetch() { mkdir -p "$OUT"; scp -q -r "${SSHO[@]}" "ubuntu@$IP:vllm-bench/out/." 
 stop_watchdog() { [[ -z "$DOG" ]] || { pkill -P "$DOG"; kill "$DOG"; } 2>/dev/null; DOG=""; }
 warn_billing() {   # the watchdog is left running on purpose
   printf '\n\033[1;31mCOULD NOT CONFIRM IT STOPPED. %s It may still be billing.\nLook for %s and terminate it by hand: %s\033[0m\n' "$1" "$NAME" "$CONSOLE"
-  [[ -z "$DOG" ]] || echo "The separate timer keeps running and will try again."
+  [[ -z "$DOG" ]] || echo "The separate timer keeps running. From 5 minutes after the time limit it tries every minute. Its log: $STATE/watchdog-$STAMP.log"
 }
 finish() {
   local rc=$? found; trap - EXIT; trap '' INT TERM HUP PIPE; set +e

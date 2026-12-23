@@ -12,6 +12,7 @@ class H(BaseHTTPRequestHandler):
     def go(self, body):
         open(D + "/api.log", "a").write(f"{self.command} {self.path} {json.dumps(body)}\n")
         if self.headers["Authorization"] != "Bearer test-key": return self.out({"error": {"message": "bad key"}}, 401)
+        if on("api-down"): return self.out({"error": {"message": "down"}}, 503)
         p = self.path
         t = {"name": "gpu_1x_a100_sxm4", "description": "1x A100 (40 GB SXM4)", "price_cents_per_hour": 199}
         if p == "/instance-types": return self.out({"data": {t["name"]: {"instance_type": t, "regions_with_capacity_available": [{"name": "us-east-1", "description": "Virginia, USA"}, {"name": "us-west-2", "description": "California, USA"}]}}})
@@ -25,6 +26,7 @@ class H(BaseHTTPRequestHandler):
             if on("odd-launch"): return self.out(json.load(open(D + "/odd-launch")))
             return self.out({"data": {"instance_ids": ["i1"]}})
         if p.endswith("/terminate"):
+            if on("refuse-terminate"): return self.out({"error": {"message": "try later"}}, 400)
             if not os.path.exists(D + "/stuck"): inst.pop(body["instance_ids"][0], None)
             return self.out({"data": {"terminated_instances": []}})
         if p == "/instances": return self.out({"data": shown()})

@@ -33,9 +33,9 @@ One command does the whole job: shows the price and asks, rents the machine, ins
 ### So a forgotten machine doesn't eat your credits
 
 - It terminates on success, on failure, on Ctrl-C, at the time limit (`--max-minutes`, default 120), and when the output is piped to a program that quits.
-- A separate timer on your computer starts before the machine is rented. It finds the machine by its unique name and terminates it 5 minutes after the limit, even if the main script died.
+- A separate timer on your computer starts before the machine is rented. It finds the machine by its unique name and terminates it 5 minutes after the limit, even if the main script died. It tries every minute until Lambda confirms, for up to a day. It stops early only if the machine has been missing from a readable list for 10 minutes.
 - If Lambda's answer to the launch is lost or makes no sense, it looks for that name for 2 minutes and terminates what it finds.
-- It says "Terminated" only if Lambda showed that machine on your account and it is now terminating or gone. If it can't confirm that, it says so in red.
+- It says "Terminated" only if Lambda showed that machine on your account and it is now terminating, or gone after a terminate call that Lambda accepted. If it can't confirm that, it says so in red.
 - `sudo shutdown` on the machine does **not** stop billing. Only terminating does.
 - **Not covered:** your own computer turning off or losing its connection. Keep it awake, and check `./lambda.sh status` afterwards.
 - Your API key stays on your computer.

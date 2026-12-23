@@ -5,7 +5,7 @@ set -uo pipefail
 export TESTS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$TESTS")"; export VLLM="${VLLM:-$(command -v vllm)}"
 [[ -x "$VLLM" ]] || { echo "set VLLM to the vllm program"; exit 1; }
-export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10
+export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10 WATCH_EVERY=1 WATCH_MISSING=5
 WORK="$(mktemp -d)"; cp "$ROOT"/*.sh "$ROOT"/summarize.py "$WORK/"; cd "$WORK"
 trap 'kill $(jobs -p) 2>/dev/null; docker rm -f x' EXIT
 "$(dirname "$(readlink -f "$VLLM")")/python3" - "$FAKE/tok" <<'PY' || exit 1
@@ -19,7 +19,7 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,ssh-down,key-in-env} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,api-down,refuse-terminate,ssh-down,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
@@ -61,7 +61,7 @@ for odd in '{"data":{"instance_ids":[null]}}' '{"data":{"instance_ids":["null"]}
   reset; echo "$odd" > "$FAKE/odd-launch"; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
   ok "odd launch answer $odd: terminated"   '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Terminating i1" a.log'
 done
-drop() { rm -f "$FAKE/hidden"; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }
+drop() { rm -f "$FAKE"/{hidden,api-down,refuse-terminate}; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }
 reset; touch "$FAKE"/{lose-launch,hidden}; ./lambda.sh run --quick 1 > a.log 2>&1; rc=$?
 ok "answer lost, never appears: red warning, watchdog stays" '[[ $rc != 0 ]] && dogs >/dev/null && grep -q "may still be billing" a.log && ! grep -q "Terminated" a.log'; drop
 reset; touch "$FAKE"/{hidden,ssh-down}; ./lambda.sh run --quick 1 > a.log 2>&1 & p=$!; sleep 4; kill -TERM $p; wait $p
@@ -71,6 +71,17 @@ ok "launch refused: says nothing was rented" '[[ $rc != 0 ]] && gone && ! dogs &
 reset; touch "$FAKE/ssh-down"; ./lambda.sh run --quick 1 > a.log 2>&1 & p=$!; sleep 4; d=$(dogs); kill -9 $p; wait $p 2>/dev/null
 n=$(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq -r '.data[0].name'); printf test-key | ./lambda.sh _watchdog "$n" 0 > w.log 2>&1
 ok "main script killed: watchdog finds it by name" '[[ -n "$d" ]] && gone && grep -q "(i1) terminated" w.log'; drop
+# the timer on its own. rent: a machine nobody else looks after. guard: the timer fires at once, and FLAG is lifted after N seconds
+rent() { curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"name":"vllm-bench-t"}' $LAMBDA_API/instance-operations/launch; }
+guard() { touch "$FAKE/$1"; (sleep "$2"; rm -f "$FAKE/$1") & printf test-key | timeout 90 ./lambda.sh _watchdog vllm-bench-t 0 > w.log 2>&1; }
+reset; rent; guard api-down 14
+ok "API down when the timer fires: keeps trying" 'gone && grep -q "read the list" w.log && ! grep -q "no machine" w.log && grep -q "(i1) terminated" w.log'; drop
+reset; rent; guard refuse-terminate 8
+ok "terminate refused for a while: timer keeps trying" 'gone && [[ $(grep -c "not confirmed" w.log) -ge 2 ]] && grep -q "(i1) terminated" w.log'; drop
+reset; t=$SECONDS; guard none 0
+ok "nothing to guard: timer stops by itself" '[[ $((SECONDS-t)) -lt 30 ]] && grep -q "no machine called vllm-bench-t on the account" w.log'
+reset; touch "$FAKE/ssh-down"; ./lambda.sh run --quick 1 > a.log 2>&1 & p=$!; sleep 6; touch "$FAKE"/{hidden,refuse-terminate}; kill -TERM $p; wait $p
+ok "seen, then missing while terminate is refused: red warning, timer stays" 'dogs >/dev/null && grep -q "may still be billing" a.log && ! grep -q "Billing has stopped" a.log'; drop
 reset; ./lambda.sh run --quick --profile chat 1 2>/dev/null | head -4 > a.log
 ok "output piped to a program that quits: still terminated" 'gone && ! dogs && grep -q "Billing has stopped" "$HOME"/.local/state/vllm-bench/ending-*.log'
 reset; FAKE_USED=9999 ./lambda.sh run 1 > a.log 2>&1;   ok "benchmark fails: still terminated"   '[[ $? != 0 ]] && gone'
