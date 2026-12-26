@@ -33,6 +33,7 @@ ok "server is removed at the end"           '[[ ! -f "$FAKE/server.pid" ]]'
 ok "math path: Marlin, from the server log" 'jq -e ".math_path==\"marlin\" and .math_kernels==[\"MarlinNvFp4LinearKernel\"]" $R/result.json'
 path() { rm -rf p; mkdir -p p/raw; cp "$R"/raw/* p/raw/; FAKE_KERNEL=$1 docker logs x > p/server.log; python3 summarize.py p; [[ "$(jq -r .math_path p/result.json)" == "$2" ]]; }
 ok "math path: native, emulation, unknown"  'path CutlassNvFp4LinearKernel native && path EmulationNvFp4LinearKernel emulation && path FlashInferCuteDslNvFp4W4A16LinearKernel null && path "" null'
+ok "math path: Humming is its own path"     'path HummingNvFp4LinearKernel humming && grep -q "4-bit math: Humming" p/summary.md && path HummingMxfp8LinearKernel null'
 reset; FAKE_POWER="[N/A]" ./bench.sh --quick --profile chat 1 > a.log 2>&1
 ok "no power reading: memory and heat stay" 'jq -e ".runs[0]|.peak_mem_gb==29.3 and .max_temp_c==61 and (has(\"avg_watts\")|not)" results/*/result.json'
 
