@@ -7,3 +7,4 @@
 - Never publish a `--quick` run.
 - Keep the model, settings and loads the same on every machine. If one has to change for a card, say so on the page.
 - After changing a script: `shellcheck -S warning *.sh`, then `tests/run_tests.sh`.
+- After any change to the scripts or the /vllm/ page, commit it to a branch and have the fable-reviewer agent check it. Fix what it finds and repeat, up to 3 rounds. Then give Mark one report and wait for him to type merge.
