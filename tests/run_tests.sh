@@ -5,8 +5,8 @@ set -uo pipefail
 export TESTS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$TESTS")"; export VLLM="${VLLM:-$(command -v vllm)}"
 [[ -x "$VLLM" ]] || { echo "set VLLM to the vllm program"; exit 1; }
-export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10 WATCH_EVERY=1 WATCH_MISSING=5
-export DOCKER_DAEMON_JSON="$FAKE/etc/daemon.json"   # on its own line: FAKE has to exist first
+export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10 WATCH_EVERY=1 WATCH_MISSING=5 SSH_GAP=1 SSH_RETRY=8
+export DOCKER_LOCK="$FAKE/docker.lock" DOCKER_DAEMON_JSON="$FAKE/etc/daemon.json"   # on its own line: FAKE has to exist first
 [[ "$DOCKER_DAEMON_JSON" == /tmp/* ]] || { echo "refusing to run: $DOCKER_DAEMON_JSON"; exit 1; }
 WORK="$(mktemp -d)"; cp "$ROOT"/*.sh "$ROOT"/summarize.py "$WORK/"; cd "$WORK"
 trap 'kill $(jobs -p) 2>/dev/null; docker rm -f x' EXIT
@@ -21,7 +21,7 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,key-in-env} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,lose-docker,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
@@ -33,6 +33,7 @@ ok "server is removed at the end"           '[[ ! -f "$FAKE/server.pid" ]]'
 ok "math path: Marlin, from the server log" 'jq -e ".math_path==\"marlin\" and .math_kernels==[\"MarlinNvFp4LinearKernel\"]" $R/result.json'
 path() { rm -rf p; mkdir -p p/raw; cp "$R"/raw/* p/raw/; FAKE_KERNEL=$1 docker logs x > p/server.log; python3 summarize.py p; [[ "$(jq -r .math_path p/result.json)" == "$2" ]]; }
 ok "math path: native, emulation, unknown"  'path CutlassNvFp4LinearKernel native && path EmulationNvFp4LinearKernel emulation && path FlashInferCuteDslNvFp4W4A16LinearKernel null && path "" null'
+ok "math path: Humming is its own path"     'path HummingNvFp4LinearKernel humming && grep -q "4-bit math: Humming" p/summary.md && path HummingMxfp8LinearKernel null'
 reset; FAKE_POWER="[N/A]" ./bench.sh --quick --profile chat 1 > a.log 2>&1
 ok "no power reading: memory and heat stay" 'jq -e ".runs[0]|.peak_mem_gb==29.3 and .max_temp_c==61 and (has(\"avg_watts\")|not)" results/*/result.json'
 
@@ -66,6 +67,15 @@ dogs() { pgrep -f "^bash $WORK/lambda.sh _watchdog"; }     # only our own, never
 ok "watchdog stopped afterwards"            '! dogs'
 ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
+once() { [[ $(starts) == 1 && $(grep -c "^docker pull" "$FAKE/docker.log") == 1 ]]; }     # bench.sh ran exactly once
+reset; echo 2 > "$FAKE/ssh-reset"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "SSH resets after the first answer: waits, then works" '[[ $rc == 0 && $(cat "$FAKE/ssh-reset") == 0 ]] && once && gone && ! dogs && [[ $(grep -c "stopped answering" a.log) == 1 ]] && ! grep -q WARNING a.log || { tail -20 a.log; false; }'
+reset; echo 2 > "$FAKE/scp-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "copy fails twice, then works"           '[[ $rc == 0 && $(grep -c "Failed: copying the scripts" a.log) == 2 ]] && once && gone && ! dogs'
+reset; touch "$FAKE/lose-start"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "answer to the start command lost: not started twice" '[[ $rc == 0 && ! -f "$FAKE/lose-start" && $(grep -c "Failed: starting the benchmark" a.log) == 1 ]] && once && gone && ! dogs && jq -e ".runs[0].failed==0" results/*/result.json'
+reset; echo 999 > "$FAKE/scp-fails"; t=$SECONDS; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "copy never works: gives up, terminated"  '[[ $rc != 0 && $((SECONDS-t)) -lt 60 && ! -f "$FAKE/remote/vllm-bench/started" ]] && grep -q "Gave up: copying the scripts" a.log && gone && ! dogs'
 reset; ./lambda.sh run --filesystem models --quick --profile chat 1 > a.log 2>&1
 ok "filesystem: right region and folder"    'grep launch "$FAKE/api.log" | grep -q "us-east-1.*models" && grep -q /lambda/nfs/models "$FAKE/docker.log" || grep -q "/lambda" a.log'
 reset; touch "$FAKE/lose-launch"; ./lambda.sh run --quick 1 > a.log 2>&1; ok "launch answer lost: found by name and terminated" 'gone && [[ $(grep -c "/launch" "$FAKE/api.log") == 1 ]] || { tail -8 a.log; grep -n launch "$FAKE/api.log"; false; }'
@@ -81,6 +91,16 @@ reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; ./lambda.sh ru
 ok "Docker settings merged, the rest kept"  '[[ $rc == 0 ]] && jq -e --argjson o "$old" "del(.\"exec-opts\")==(\$o|del(.\"exec-opts\")) and .\"exec-opts\"==[\"isolation=x\",\"native.cgroupdriver=cgroupfs\"]" "$DOCKER_DAEMON_JSON"'
 reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "Docker won't restart: old settings back, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "$old" ]] && gone'
+reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; touch "$FAKE/lose-docker"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "answer to the Docker step lost: done again, original kept" '[[ $rc == 0 && ! -f "$FAKE/lose-docker" && $(grep -c "Failed: the Docker setting" a.log) == 1 && "$(cat "$DOCKER_DAEMON_JSON.before-vllm-bench")" == "$old" ]] && ! grep -q WARNING a.log && grep -q cgroupfs "$DOCKER_DAEMON_JSON" && once && gone'
+reset; touch "$FAKE"/{lose-docker,restart-fails}; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "Docker step lost after a failed restart: works the second time" '[[ $rc == 0 ]] && ! grep -q WARNING a.log && grep -q cgroupfs "$DOCKER_DAEMON_JSON" && once && gone'
+reset; mkdir -p "$FAKE/etc"; : > "$DOCKER_DAEMON_JSON"; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "empty Docker settings file, restart fails: empty file back" '[[ $rc == 0 && -e "$DOCKER_DAEMON_JSON" && ! -s "$DOCKER_DAEMON_JSON" ]] && grep -q WARNING a.log && once && gone'
+reset; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "no Docker settings file, restart fails: no file left" '[[ $rc == 0 && ! -e "$DOCKER_DAEMON_JSON" ]] && grep -q WARNING a.log && once && gone'
+reset; { flock 9; sleep 14; echo "first try done" >> "$FAKE/docker.log"; } 9>"$DOCKER_LOCK" & ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "first Docker step still busy: the next one waits for it" '[[ $rc == 0 && "$(grep -E "^first try done|^systemctl restart docker" "$FAKE/docker.log" | sed -n 1p)" == "first try done" ]] && ! grep -q WARNING a.log && once && gone'
 reset; mkdir -p "$FAKE/etc"; echo "not json" > "$DOCKER_DAEMON_JSON"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "unreadable Docker settings: untouched, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "not json" ]] && gone'
 drop() { rm -f "$FAKE"/{hidden,api-down,refuse-terminate}; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }

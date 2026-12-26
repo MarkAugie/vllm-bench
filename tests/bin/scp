@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 # pretend scp: a local copy into or out of $FAKE/remote
+# scp-fails: holds how many more copies fail
+n=$(cat "$FAKE/scp-fails" 2>/dev/null || echo 0)
+if [[ $n -gt 0 ]]; then echo $((n - 1)) > "$FAKE/scp-fails"; echo "scp: Connection closed" >&2; exit 255; fi
 a=(); while [[ $# -gt 0 ]]; do case "$1" in -o|-i) shift 2;; -*) shift;; *) a+=("${1/#ubuntu@127.0.0.1:/$FAKE/remote/}"); shift;; esac; done
 exec cp -r "${a[@]}"

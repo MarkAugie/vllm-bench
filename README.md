@@ -36,6 +36,7 @@ One command does the whole job: shows the price and asks, rents the machine, ins
 - A separate timer on your computer starts before the machine is rented. It finds the machine by its unique name and terminates it 5 minutes after the limit, even if the main script died. It tries every minute until Lambda confirms, for up to a day. It stops early only if the machine has been missing from a readable list for 10 minutes.
 - If Lambda's answer to the launch is lost or makes no sense, it looks for that name for 2 minutes and terminates what it finds.
 - It says "Terminated" only if Lambda showed that machine on your account and it is now terminating, or gone after a terminate call that Lambda accepted. If it can't confirm that, it says so in red.
+- A new machine can drop connections while it finishes starting. The script waits until it has answered 3 more times in a row, then retries each step (Docker setting, folder, copy, start) for up to 3 minutes if the connection drops. If the Docker setting still can't be applied, it warns and carries on. If the folder, copy or start still fails, it gives up and terminates the machine, even if the benchmark had just started. The benchmark is never started twice.
 - `sudo shutdown` on the machine does **not** stop billing. Only terminating does.
 - **Not covered:** your own computer turning off or losing its connection. Keep it awake, and check `./lambda.sh status` afterwards.
 - Your API key stays on your computer.
@@ -60,7 +61,7 @@ It uses vLLM's own benchmark tool (`vllm bench serve`). Every request writes its
 
 ## Good to know
 
-- **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, 17.4 GB. NVFP4 is a 4-bit format that only NVIDIA's Blackwell cards (RTX 50 series, B200) calculate with directly. On older cards vLLM keeps the weights in 4 bits and does the math in 16 bits. That path ("Marlin") worked on an A100 and is reported working on RTX 3090s, but Meta lists this file for Blackwell cards only. `result.json` records which path vLLM used: `native`, `marlin`, `emulation`, or `null` if its log doesn't say.
+- **Model:** `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, 17.4 GB. NVFP4 is a 4-bit format that only NVIDIA's Blackwell cards (RTX 50 series, B200) calculate with directly. On older cards vLLM keeps the weights in 4 bits and does the math in 16 bits. That path ("Marlin") worked on an A100 and is reported working on RTX 3090s, but Meta lists this file for Blackwell cards only. `result.json` records which path vLLM used: `native`, `marlin`, `humming` (what it chose on an H100), `emulation`, or `null` if its log doesn't say.
 - **If the container loses the GPU:** on some machines a system reload cuts a running container off from the GPU ([NVIDIA's explanation](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html)). If that happens while the server starts, `bench.sh` tries once more with a new container and `result.json` says so (`gpu_lost_retries`). On rented machines only, `lambda.sh` also applies NVIDIA's workaround to Docker first. `bench.sh` never does that on your own computer. `docker.txt` in the results has the details.
 - **Two smaller cards:** the model is split across all GPUs in the machine. `--gpus 1` uses one.
 - **Not measured:** draft-model speedups (DFlash). Random text makes them look worse than they are.

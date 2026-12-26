@@ -58,7 +58,9 @@ def math_path(log):
         return None, []
     if all(k in NATIVE for k in kernels):
         return "native", kernels
-    return {("MarlinNvFp4LinearKernel",): "marlin", ("EmulationNvFp4LinearKernel",): "emulation"}.get(tuple(kernels)), kernels
+    # Humming is what vLLM picked on the H100. Its log says it runs the 4-bit activations "as unquantized", so it isn't native.
+    return {("MarlinNvFp4LinearKernel",): "marlin", ("HummingNvFp4LinearKernel",): "humming",
+            ("EmulationNvFp4LinearKernel",): "emulation"}.get(tuple(kernels)), kernels
 
 
 runs = []
@@ -90,6 +92,7 @@ result = {"schema": 1, "label": a.label, "date": datetime.date.today().isoformat
 
 L = [f"# {a.label}", "", f"{a.gpus}x {a.gpu}, driver {a.driver}{', WSL2' if a.wsl else ''}. Model `{a.model}`. {result['date']}.",
      "", "4-bit math: " + {"native": "native (stored and calculated in 4 bits)", "marlin": "Marlin (stored in 4 bits, calculated in 16)",
+                           "humming": "Humming (stored in 4 bits, activations run as unquantized)",
                            "emulation": "emulation (slow)"}.get(path, "not known") + (f" ({', '.join(kernels)})." if kernels else ".")]
 if a.retries:
     L += ["", "The container lost sight of the GPU while starting, so the server was started again in a new container before measuring."]

@@ -2,4 +2,15 @@
 [[ -z "${LAMBDA_API_KEY:-}" ]] || touch "$FAKE/key-in-env"
 while [[ $1 != ubuntu@* ]]; do shift; done; shift
 [[ -f "$FAKE/ssh-down" ]] && exit 255
-mkdir -p "$FAKE/remote"; cd "$FAKE/remote" && exec bash -c "$*"
+# ssh-reset: holds how many connections are reset right after the first one that worked
+if [[ -f "$FAKE/ssh-reset" ]]; then
+  n=$(cat "$FAKE/ssh-reset")
+  if [[ ! -f "$FAKE/ssh-seen" ]]; then touch "$FAKE/ssh-seen"
+  elif [[ $n -gt 0 ]]; then echo $((n - 1)) > "$FAKE/ssh-reset"; echo "Connection reset by 127.0.0.1 port 22" >&2; exit 255; fi
+fi
+mkdir -p "$FAKE/remote"; cd "$FAKE/remote" || exit 1
+# lose-start: the start command gets through, but its answer is lost (once)
+if [[ -f "$FAKE/lose-start" && "$*" == *"nohup setsid"* ]]; then rm -f "$FAKE/lose-start"; bash -c "$*"; echo "Connection reset" >&2; exit 255; fi
+# lose-docker: the Docker step runs on the machine, but its answer is lost (once)
+if [[ -f "$FAKE/lose-docker" && "$*" == "bash -s" ]]; then rm -f "$FAKE/lose-docker"; bash -s; echo "Connection reset" >&2; exit 255; fi
+exec bash -c "$*"
