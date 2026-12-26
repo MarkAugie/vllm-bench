@@ -243,11 +243,13 @@ until [[ -n "$IP" ]] && rsh true 2>/dev/null; do
 done; echo " $IP"
 # A new machine can answer once and then drop connections while it finishes starting.
 # Go on only after 3 more answers in a row.
-STEADY=0
+STEADY=0 TOLD=0
 while [[ $STEADY -lt 3 ]]; do
   [[ $(date +%s) -lt $DEADLINE ]] || die "It answered once, but SSH never became steady."
   sleep "$SSH_GAP"
-  if rsh true 2>/dev/null; then STEADY=$((STEADY + 1)); else STEADY=0; echo "It stopped answering. Waiting until it's steady."; fi
+  if rsh true 2>/dev/null; then STEADY=$((STEADY + 1)); else
+    STEADY=0; [[ $TOLD -eq 1 ]] || echo "It stopped answering. Waiting until it's steady."; TOLD=1
+  fi
 done
 # patiently WHAT COMMAND...: repeat a step that is safe to repeat, for up to SSH_RETRY seconds, never past the time limit.
 patiently() {
@@ -277,14 +279,15 @@ d = json.loads(text) if text.strip() else {}
 opts = d.get("exec-opts", [])
 if not isinstance(opts, list): sys.exit("exec-opts is not a list")
 d["exec-opts"] = [o for o in opts if not o.startswith(key)] + [key + "cgroupfs"]
-if os.path.exists(f): shutil.copy2(f, f + ".before-vllm-bench")
 os.makedirs(os.path.dirname(f), exist_ok=True)
+old = f + ".before-vllm-bench"          # made once, so a second try keeps the real original. Empty: there was no file
+if not os.path.exists(old): shutil.copy2(f, old) if os.path.exists(f) else open(old, "w").close()
 with open(f + ".new", "w") as out: out.write(json.dumps(d, indent=4) + "\n")
 os.replace(f + ".new", f)
 ' "$F" || { echo "Could not change $F."; return 1; }
   if ! sudo -n timeout 120 systemctl restart docker; then
     echo "Docker did not restart. Putting the old settings back."
-    if [ -e "$F.before-vllm-bench" ]; then sudo -n mv "$F.before-vllm-bench" "$F"; else sudo -n rm -f "$F"; fi
+    if [ -s "$F.before-vllm-bench" ]; then sudo -n mv "$F.before-vllm-bench" "$F"; else sudo -n rm -f "$F" "$F.before-vllm-bench"; fi
     sudo -n systemctl reset-failed docker; sudo -n timeout 120 systemctl restart docker; return 1
   fi
   now=$(sudo -n docker info --format "{{.CgroupDriver}}")
@@ -296,13 +299,23 @@ REMOTE
 }
 
 say "4/6 Running the benchmark (safe to lose the connection)"
-prevent_gpu_loss || printf '\033[1;33mWARNING:\033[0m the Docker setting that protects the GPU connection was not applied. Carrying on without it.\n'
+# Again only when the connection failed (ssh returns 255). A "no" from the machine itself is final.
+protect_gpu() {
+  local rc end=$(( $(date +%s) + SSH_RETRY )); [[ $end -le $DEADLINE ]] || end=$DEADLINE
+  while :; do
+    rc=0; prevent_gpu_loss || rc=$?
+    [[ $rc -eq 255 && $(date +%s) -lt $end ]] || return "$rc"
+    echo "Failed: the Docker setting (connection lost). Trying again."; sleep "$POLL"
+  done
+}
+protect_gpu || printf '\033[1;33mWARNING:\033[0m the Docker setting that protects the GPU connection was not applied. Carrying on without it.\n'
 patiently "making the folder" rsh mkdir -p vllm-bench
 patiently "copying the scripts" scp -q "${SSHO[@]}" "$HERE/bench.sh" "$HERE/summarize.py" "ubuntu@$IP:vllm-bench/"
 ARGS=(--label "$LABEL" --price "$PRICE" --out out --max-minutes "$MAX_MIN")
 [[ -z "$FS" ]] || ARGS+=(--model-dir "/lambda/nfs/$FS/vllm-models")
 # Safe to repeat: only one call can ever make the folder "started", and only that call starts bench.sh.
 # So if the answer is lost, the next try sees that it's already running. run.log appears when it really started.
+# If the machine made the folder but never got to the start, nothing runs: this gives up and the machine is terminated.
 patiently "starting the benchmark" rsh "cd vllm-bench || exit 1
 if mkdir started 2>/dev/null; then nohup setsid bash -c 'bash bench.sh \"\$@\"; echo \$? > exit-code' _ $(printf '%q ' "${ARGS[@]}" "${PASS[@]}") > run.log 2>&1 & fi
 for i in 1 2 3 4 5; do [ ! -e run.log ] || exit 0; sleep 1; done; exit 1"

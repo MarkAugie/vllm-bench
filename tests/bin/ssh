@@ -11,4 +11,6 @@ fi
 mkdir -p "$FAKE/remote"; cd "$FAKE/remote" || exit 1
 # lose-start: the start command gets through, but its answer is lost (once)
 if [[ -f "$FAKE/lose-start" && "$*" == *"nohup setsid"* ]]; then rm -f "$FAKE/lose-start"; bash -c "$*"; echo "Connection reset" >&2; exit 255; fi
+# lose-docker: the Docker step runs on the machine, but its answer is lost (once)
+if [[ -f "$FAKE/lose-docker" && "$*" == "bash -s" ]]; then rm -f "$FAKE/lose-docker"; bash -s; echo "Connection reset" >&2; exit 255; fi
 exec bash -c "$*"

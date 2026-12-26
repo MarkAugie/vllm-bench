@@ -36,7 +36,7 @@ One command does the whole job: shows the price and asks, rents the machine, ins
 - A separate timer on your computer starts before the machine is rented. It finds the machine by its unique name and terminates it 5 minutes after the limit, even if the main script died. It tries every minute until Lambda confirms, for up to a day. It stops early only if the machine has been missing from a readable list for 10 minutes.
 - If Lambda's answer to the launch is lost or makes no sense, it looks for that name for 2 minutes and terminates what it finds.
 - It says "Terminated" only if Lambda showed that machine on your account and it is now terminating, or gone after a terminate call that Lambda accepted. If it can't confirm that, it says so in red.
-- A new machine can drop connections while it finishes starting. The script waits until it has answered 3 more times in a row, then retries the copy and the start for up to 3 minutes each. The benchmark is never started twice.
+- A new machine can drop connections while it finishes starting. The script waits until it has answered 3 more times in a row, then retries each step (Docker setting, folder, copy, start) for up to 3 minutes if the connection drops. After that it gives up and terminates the machine, even if the benchmark had just started. The benchmark is never started twice.
 - `sudo shutdown` on the machine does **not** stop billing. Only terminating does.
 - **Not covered:** your own computer turning off or losing its connection. Keep it awake, and check `./lambda.sh status` afterwards.
 - Your API key stays on your computer.

@@ -21,7 +21,7 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,key-in-env} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,lose-docker,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
@@ -69,7 +69,7 @@ ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
 once() { [[ $(starts) == 1 && $(grep -c "^docker pull" "$FAKE/docker.log") == 1 ]]; }     # bench.sh ran exactly once
 reset; echo 2 > "$FAKE/ssh-reset"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
-ok "SSH resets after the first answer: waits, then works" '[[ $rc == 0 && $(cat "$FAKE/ssh-reset") == 0 ]] && once && gone && ! dogs && [[ $(grep -c "stopped answering" a.log) == 2 ]] && ! grep -q WARNING a.log || { tail -20 a.log; false; }'
+ok "SSH resets after the first answer: waits, then works" '[[ $rc == 0 && $(cat "$FAKE/ssh-reset") == 0 ]] && once && gone && ! dogs && [[ $(grep -c "stopped answering" a.log) == 1 ]] && ! grep -q WARNING a.log || { tail -20 a.log; false; }'
 reset; echo 2 > "$FAKE/scp-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "copy fails twice, then works"           '[[ $rc == 0 && $(grep -c "Failed: copying the scripts" a.log) == 2 ]] && once && gone && ! dogs'
 reset; touch "$FAKE/lose-start"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
@@ -91,6 +91,10 @@ reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; ./lambda.sh ru
 ok "Docker settings merged, the rest kept"  '[[ $rc == 0 ]] && jq -e --argjson o "$old" "del(.\"exec-opts\")==(\$o|del(.\"exec-opts\")) and .\"exec-opts\"==[\"isolation=x\",\"native.cgroupdriver=cgroupfs\"]" "$DOCKER_DAEMON_JSON"'
 reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "Docker won't restart: old settings back, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "$old" ]] && gone'
+reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; touch "$FAKE/lose-docker"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "answer to the Docker step lost: done again, original kept" '[[ $rc == 0 && ! -f "$FAKE/lose-docker" && $(grep -c "Failed: the Docker setting" a.log) == 1 && "$(cat "$DOCKER_DAEMON_JSON.before-vllm-bench")" == "$old" ]] && ! grep -q WARNING a.log && grep -q cgroupfs "$DOCKER_DAEMON_JSON" && once && gone'
+reset; touch "$FAKE"/{lose-docker,restart-fails}; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "Docker step lost after a failed restart: works the second time" '[[ $rc == 0 ]] && ! grep -q WARNING a.log && grep -q cgroupfs "$DOCKER_DAEMON_JSON" && once && gone'
 reset; mkdir -p "$FAKE/etc"; echo "not json" > "$DOCKER_DAEMON_JSON"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "unreadable Docker settings: untouched, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "not json" ]] && gone'
 drop() { rm -f "$FAKE"/{hidden,api-down,refuse-terminate}; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }
