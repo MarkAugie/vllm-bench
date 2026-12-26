@@ -248,9 +248,10 @@ while [[ $STEADY -lt 3 ]]; do
   [[ $(date +%s) -lt $DEADLINE ]] || die "It answered once, but SSH never became steady."
   sleep "$SSH_GAP"
   if rsh true 2>/dev/null; then STEADY=$((STEADY + 1)); else
-    STEADY=0; [[ $TOLD -eq 1 ]] || echo "It stopped answering. Waiting until it's steady."; TOLD=1
+    STEADY=0; [[ $TOLD -eq 1 ]] || printf "It stopped answering. Waiting until it's steady."; TOLD=1; printf '.'
   fi
 done
+[[ $TOLD -eq 0 ]] || echo
 # patiently WHAT COMMAND...: repeat a step that is safe to repeat, for up to SSH_RETRY seconds, never past the time limit.
 patiently() {
   local what=$1 end; shift
@@ -271,6 +272,8 @@ main() {
   F="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"     # the variable is only for the tests
   if [ -z "${DOCKER_DAEMON_JSON:-}" ] && grep -qi microsoft /proc/version; then echo "This is WSL, not a rented machine."; return 1; fi
   command -v docker >/dev/null || { echo "Docker isn't installed yet."; return 1; }
+  # After a lost connection, the first try may still be busy here. One at a time.
+  exec 9>/tmp/vllm-bench-docker.lock; flock -w 150 9 || { echo "Another try is still busy."; return 1; }
   sudo -n python3 -c '
 import json, os, shutil, sys
 f = sys.argv[1]; key = "native.cgroupdriver="
@@ -280,14 +283,14 @@ opts = d.get("exec-opts", [])
 if not isinstance(opts, list): sys.exit("exec-opts is not a list")
 d["exec-opts"] = [o for o in opts if not o.startswith(key)] + [key + "cgroupfs"]
 os.makedirs(os.path.dirname(f), exist_ok=True)
-old = f + ".before-vllm-bench"          # made once, so a second try keeps the real original. Empty: there was no file
-if not os.path.exists(old): shutil.copy2(f, old) if os.path.exists(f) else open(old, "w").close()
+old, none = f + ".before-vllm-bench", f + ".none-before-vllm-bench"    # made once, so a second try keeps the real original
+if not os.path.exists(old) and not os.path.exists(none): shutil.copy2(f, old) if os.path.exists(f) else open(none, "w").close()
 with open(f + ".new", "w") as out: out.write(json.dumps(d, indent=4) + "\n")
 os.replace(f + ".new", f)
 ' "$F" || { echo "Could not change $F."; return 1; }
   if ! sudo -n timeout 120 systemctl restart docker; then
     echo "Docker did not restart. Putting the old settings back."
-    if [ -s "$F.before-vllm-bench" ]; then sudo -n mv "$F.before-vllm-bench" "$F"; else sudo -n rm -f "$F" "$F.before-vllm-bench"; fi
+    if [ -e "$F.before-vllm-bench" ]; then sudo -n mv "$F.before-vllm-bench" "$F"; else sudo -n rm -f "$F" "$F.none-before-vllm-bench"; fi
     sudo -n systemctl reset-failed docker; sudo -n timeout 120 systemctl restart docker; return 1
   fi
   now=$(sudo -n docker info --format "{{.CgroupDriver}}")

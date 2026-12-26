@@ -95,6 +95,10 @@ reset; mkdir -p "$FAKE/etc"; echo "$old" > "$DOCKER_DAEMON_JSON"; touch "$FAKE/l
 ok "answer to the Docker step lost: done again, original kept" '[[ $rc == 0 && ! -f "$FAKE/lose-docker" && $(grep -c "Failed: the Docker setting" a.log) == 1 && "$(cat "$DOCKER_DAEMON_JSON.before-vllm-bench")" == "$old" ]] && ! grep -q WARNING a.log && grep -q cgroupfs "$DOCKER_DAEMON_JSON" && once && gone'
 reset; touch "$FAKE"/{lose-docker,restart-fails}; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "Docker step lost after a failed restart: works the second time" '[[ $rc == 0 ]] && ! grep -q WARNING a.log && grep -q cgroupfs "$DOCKER_DAEMON_JSON" && once && gone'
+reset; mkdir -p "$FAKE/etc"; : > "$DOCKER_DAEMON_JSON"; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "empty Docker settings file, restart fails: empty file back" '[[ $rc == 0 && -e "$DOCKER_DAEMON_JSON" && ! -s "$DOCKER_DAEMON_JSON" ]] && grep -q WARNING a.log && once && gone'
+reset; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "no Docker settings file, restart fails: no file left" '[[ $rc == 0 && ! -e "$DOCKER_DAEMON_JSON" ]] && grep -q WARNING a.log && once && gone'
 reset; mkdir -p "$FAKE/etc"; echo "not json" > "$DOCKER_DAEMON_JSON"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "unreadable Docker settings: untouched, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "not json" ]] && gone'
 drop() { rm -f "$FAKE"/{hidden,api-down,refuse-terminate}; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }
