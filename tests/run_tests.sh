@@ -6,7 +6,7 @@ export TESTS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$TESTS")"; export VLLM="${VLLM:-$(command -v vllm)}"
 [[ -x "$VLLM" ]] || { echo "set VLLM to the vllm program"; exit 1; }
 export FAKE="$(mktemp -d)" HOME="$(mktemp -d)" PATH="$TESTS/bin:$PATH" LAMBDA_API=http://127.0.0.1:8099 LAMBDA_API_KEY=test-key ASSUME_YES=1 POLL_SECONDS=1 SEARCH_SECONDS=10 WATCH_EVERY=1 WATCH_MISSING=5 SSH_GAP=1 SSH_RETRY=8
-export DOCKER_DAEMON_JSON="$FAKE/etc/daemon.json"   # on its own line: FAKE has to exist first
+export DOCKER_LOCK="$FAKE/docker.lock" DOCKER_DAEMON_JSON="$FAKE/etc/daemon.json"   # on its own line: FAKE has to exist first
 [[ "$DOCKER_DAEMON_JSON" == /tmp/* ]] || { echo "refusing to run: $DOCKER_DAEMON_JSON"; exit 1; }
 WORK="$(mktemp -d)"; cp "$ROOT"/*.sh "$ROOT"/summarize.py "$WORK/"; cd "$WORK"
 trap 'kill $(jobs -p) 2>/dev/null; docker rm -f x' EXIT
@@ -99,6 +99,8 @@ reset; mkdir -p "$FAKE/etc"; : > "$DOCKER_DAEMON_JSON"; touch "$FAKE/restart-fai
 ok "empty Docker settings file, restart fails: empty file back" '[[ $rc == 0 && -e "$DOCKER_DAEMON_JSON" && ! -s "$DOCKER_DAEMON_JSON" ]] && grep -q WARNING a.log && once && gone'
 reset; touch "$FAKE/restart-fails"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "no Docker settings file, restart fails: no file left" '[[ $rc == 0 && ! -e "$DOCKER_DAEMON_JSON" ]] && grep -q WARNING a.log && once && gone'
+reset; { flock 9; sleep 14; echo "first try done" >> "$FAKE/docker.log"; } 9>"$DOCKER_LOCK" & ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "first Docker step still busy: the next one waits for it" '[[ $rc == 0 && "$(grep -E "^first try done|^systemctl restart docker" "$FAKE/docker.log" | sed -n 1p)" == "first try done" ]] && ! grep -q WARNING a.log && once && gone'
 reset; mkdir -p "$FAKE/etc"; echo "not json" > "$DOCKER_DAEMON_JSON"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "unreadable Docker settings: untouched, warns, carries on" '[[ $rc == 0 ]] && grep -q WARNING a.log && [[ "$(cat "$DOCKER_DAEMON_JSON")" == "not json" ]] && gone'
 drop() { rm -f "$FAKE"/{hidden,api-down,refuse-terminate}; curl -s -o /dev/null -H "Authorization: Bearer test-key" -d '{"instance_ids":["i1"]}' $LAMBDA_API/instance-operations/terminate; pkill -f "^bash $WORK/lambda.sh _watchdog"; sleep 1; }

@@ -272,8 +272,11 @@ main() {
   F="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"     # the variable is only for the tests
   if [ -z "${DOCKER_DAEMON_JSON:-}" ] && grep -qi microsoft /proc/version; then echo "This is WSL, not a rented machine."; return 1; fi
   command -v docker >/dev/null || { echo "Docker isn't installed yet."; return 1; }
-  # After a lost connection, the first try may still be busy here. One at a time.
-  exec 9>/tmp/vllm-bench-docker.lock; flock -w 150 9 || { echo "Another try is still busy."; return 1; }
+  # After a lost connection, the first try may still be busy here (two restarts of 120 s at most). One at a time.
+  if command -v flock >/dev/null; then
+    exec 9>"${DOCKER_LOCK:-/tmp/vllm-bench-docker.lock}"     # the variable is only for the tests
+    flock -w 260 9 || { echo "Another try is still busy."; return 1; }
+  fi
   sudo -n python3 -c '
 import json, os, shutil, sys
 f = sys.argv[1]; key = "native.cgroupdriver="
