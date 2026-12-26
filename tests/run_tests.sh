@@ -21,7 +21,7 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,lose-docker,key-in-env} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,cuda-802,cuda-odd,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,lose-docker,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
@@ -64,6 +64,13 @@ reset; echo 9 > "$FAKE/gpu-lost"; ./bench.sh --quick --profile chat 1 > a.log 2>
 ok "GPU lost twice: stops, clear message"   '[[ $rc != 0 && $(starts) == 2 ]] && grep -q "lost sight of the GPU again" a.log && grep -q "ValueError: vLLM needs Triton" a.log && [[ ! -e "$(echo results/*/result.json)" ]]'
 reset; touch "$FAKE/crash"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "other crash: no retry, first error shown" '[[ $rc != 0 && $(starts) == 1 ]] && grep -q "ValueError: disk is full" a.log && ! grep -q "lost sight" a.log'
+
+reset; echo 1 > "$FAKE/cuda-802"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "CUDA not ready at first: waits, then works" '[[ $rc == 0 && $(starts) == 1 ]] && grep -q "CUDA is ready after" a.log && grep -q "Fabric Manager at the first try" results/*/docker.txt && jq -e ".runs[0].failed==0" results/*/result.json'
+reset; echo 99 > "$FAKE/cuda-802"; CUDA_WAIT=5 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "CUDA never ready: stops before the download, clear message" '[[ $rc != 0 ]] && ! grep -q "^docker run -d\|snapshot_download" "$FAKE/docker.log" && grep -q "STOP.*CUDA doesn.t work on this machine" a.log && grep -q "Fabric Manager at the last try" results/*/docker.txt && ! grep -qE "^systemctl (re)?start" "$FAKE/docker.log"'
+reset; echo 100 > "$FAKE/cuda-odd"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "another answer from CUDA: carries on"    '[[ $rc == 0 && $(starts) == 1 ]] && grep -q "Could not check CUDA first (answer: 100)" a.log'
 
 gone() { [[ $(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq '.data|length') == 0 ]]; }
 reset; ./lambda.sh run --quick 1 2 > a.log 2>&1; rc=$?

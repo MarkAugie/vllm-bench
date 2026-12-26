@@ -159,6 +159,33 @@ say "2/5 Getting vLLM (Docker image)"
 "${DOCKER[@]}" pull -q "$IMAGE"
 DIGEST=$("${DOCKER[@]}" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$IMAGE")
 
+# On machines with linked cards, CUDA answers 802 ("system not yet initialized") until NVIDIA's Fabric Manager is ready.
+# Asks the driver itself, so the CUDA version in the image doesn't matter. Only reads, changes nothing on the machine.
+cuda_code() {
+  timeout 60 "${DOCKER[@]}" run --rm --name "$NAME-cuda" --gpus all --entrypoint python3 "$IMAGE" \
+    -c 'import ctypes; print(ctypes.CDLL("libcuda.so.1").cuInit(0))' 2>/dev/null | tail -n 1
+  "${DOCKER[@]}" rm -f "$NAME-cuda" >/dev/null 2>&1 || true
+}
+fabric_details() {
+  echo; echo "CUDA answered 802 (system not yet initialized). $1:"
+  systemctl status nvidia-fabricmanager --no-pager -l 2>&1 | tail -n 25
+  nvidia-smi -q 2>/dev/null | grep -i -A 3 'fabric' || echo "nvidia-smi says nothing about the fabric"
+}
+WAIT_FROM=$(date +%s); WAITED=0
+while CODE=$(cuda_code) || true; [[ "$CODE" == 802 ]]; do
+  if [[ $WAITED -eq 0 ]]; then
+    fabric_details "NVIDIA Fabric Manager at the first try" >> "$OUT/docker.txt" || true
+    echo "CUDA isn't ready on this machine yet (error 802). Trying for up to ${CUDA_WAIT:-180} seconds."; WAITED=1
+  fi
+  if [[ $(( $(date +%s) - WAIT_FROM )) -ge ${CUDA_WAIT:-180} ]]; then
+    fabric_details "NVIDIA Fabric Manager at the last try" >> "$OUT/docker.txt" || true
+    die "CUDA doesn't work on this machine (error 802, system not yet initialized). That is a problem with the machine, usually NVIDIA's Fabric Manager, not with vLLM or the model. Details: docker.txt in the results folder."
+  fi
+  sleep 10; printf '.'
+done
+if [[ $WAITED -eq 1 ]]; then echo " CUDA is ready after $(( $(date +%s) - WAIT_FROM ))s." | tee -a "$OUT/docker.txt"
+elif [[ "$CODE" != 0 ]]; then echo "Could not check CUDA first (answer: ${CODE:-none}). Carrying on."; fi
+
 say "3/5 Getting the model (skipped if it's already in $MODEL_DIR)"
 T0=$(date +%s)
 "${DOCKER[@]}" run --rm ${ENVS[@]+"${ENVS[@]}"} -v "$MODEL_DIR:/root/.cache/huggingface" --entrypoint python3 "$IMAGE" \
