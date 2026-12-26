@@ -45,6 +45,15 @@ reset; FAKE_GPU="NVIDIA GeForce RTX 3090" FAKE_DRIVER=570.1 ./bench.sh 1 > a.log
 reset; t=$SECONDS; MINUTE=25 ./bench.sh --max-minutes 1 --profile chat 200 400 800 1600 3200 > a.log 2>&1; rc=$?
 ok "time limit interrupts a running test"   '[[ $rc != 0 && $((SECONDS-t)) -lt 60 && ! -f "$FAKE/server.pid" ]] && grep -q "Time limit" a.log'
 
+reset; FAKE_GPUS=2 ./bench.sh --copies 2 --quick --profile chat 1 4 > a.log 2>&1; rc=$?
+ok "two copies: one GPU each, requests per copy saved" '[[ $rc == 0 ]] && grep "^docker run -d" "$FAKE/docker.log" | grep -q -- "--tensor-parallel-size 1 --data-parallel-size 2 " && jq -e ".copies==2 and .gpus==2 and (.runs|length)==2 and all(.runs[]; .failed==0 and .peak_mem_gb==58.6 and (.requests_per_copy|length)==2 and (.requests_per_copy|add)>=.completed and (.requests_per_copy|add)<=.completed+3 and (.requests_per_copy|min)>0)" results/*/result.json && grep -q "2 separate copies" results/*/summary.md || { tail -20 a.log; false; }'
+rm results/*/raw/before-chat-4.txt; python3 summarize.py results/*/ --copies 2 --gpus 2
+ok "a counter is missing: not known, not a guess" 'jq -e ".runs[0].requests_per_copy!=null and .runs[1].requests_per_copy==null" results/*/result.json && grep -q "chat 4: not known" results/*/summary.md'
+reset; FAKE_GPUS=2 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "two GPUs without --copies: split, as before" '[[ $rc == 0 ]] && grep "^docker run -d" "$FAKE/docker.log" | grep -q -- "--served-model-name bench --tensor-parallel-size 2 --max-model-len" && ! grep -q data-parallel "$FAKE/docker.log" && jq -e ".copies==1 and (.runs[0]|has(\"requests_per_copy\")|not)" results/*/result.json'
+nofit() { reset; FAKE_GPUS=$1 ./bench.sh --copies "$2" 1 > a.log 2>&1; [[ $? != 0 && ! -d results ]] && grep -q "fit: " a.log; }
+ok "copies that don't fit the GPUs: refuses" 'nofit 1 2 && nofit 3 2 && nofit 2 0 && nofit 2 x'
+
 starts() { grep -c "^docker run -d" "$FAKE/docker.log"; }
 ok "normal run: no retry recorded"          'jq -e ".gpu_lost_retries==0" $R0'
 reset; echo 1 > "$FAKE/gpu-lost"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
@@ -67,6 +76,8 @@ dogs() { pgrep -f "^bash $WORK/lambda.sh _watchdog"; }     # only our own, never
 ok "watchdog stopped afterwards"            '! dogs'
 ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
+reset; FAKE_GPUS=2 ./lambda.sh run --label "2x H100, a copy on each" --copies 2 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "copies and a label with a comma reach the rented machine" '[[ $rc == 0 && -d "$(echo results/*-2x-h100-a-copy-on-each)" ]] && gone && ! dogs && jq -e ".label==\"2x H100, a copy on each\" and .copies==2 and (.runs[0].requests_per_copy|length)==2" results/*/result.json || { tail -20 a.log; false; }'
 once() { [[ $(starts) == 1 && $(grep -c "^docker pull" "$FAKE/docker.log") == 1 ]]; }     # bench.sh ran exactly once
 reset; echo 2 > "$FAKE/ssh-reset"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "SSH resets after the first answer: waits, then works" '[[ $rc == 0 && $(cat "$FAKE/ssh-reset") == 0 ]] && once && gone && ! dogs && [[ $(grep -c "stopped answering" a.log) == 1 ]] && ! grep -q WARNING a.log || { tail -20 a.log; false; }'
