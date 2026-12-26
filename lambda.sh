@@ -11,6 +11,8 @@ STATE="$HOME/.local/state/vllm-bench"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLL="${POLL_SECONDS:-10}"
 SEARCH="${SEARCH_SECONDS:-120}"   # how long to look for a machine that should be on the account
+SSH_GAP="${SSH_GAP:-5}"           # seconds between the checks that a new machine keeps answering
+SSH_RETRY="${SSH_RETRY:-180}"     # how long to retry a step when the connection fails
 CONSOLE="https://cloud.lambda.ai/instances"
 
 usage() { cat <<'H'
@@ -239,6 +241,23 @@ until [[ -n "$IP" ]] && rsh true 2>/dev/null; do
   [[ "$(jq -r '.data.id // empty' <<<"$INFO" 2>/dev/null)" != "$ID" ]] || SEEN_ID=$ID
   IP=$(jq -r 'select(.data.status=="active")|.data.ip // empty' <<<"$INFO" 2>/dev/null) || IP=""
 done; echo " $IP"
+# A new machine can answer once and then drop connections while it finishes starting.
+# Go on only after 3 more answers in a row.
+STEADY=0
+while [[ $STEADY -lt 3 ]]; do
+  [[ $(date +%s) -lt $DEADLINE ]] || die "It answered once, but SSH never became steady."
+  sleep "$SSH_GAP"
+  if rsh true 2>/dev/null; then STEADY=$((STEADY + 1)); else STEADY=0; echo "It stopped answering. Waiting until it's steady."; fi
+done
+# patiently WHAT COMMAND...: repeat a step that is safe to repeat, for up to SSH_RETRY seconds, never past the time limit.
+patiently() {
+  local what=$1 end; shift
+  end=$(( $(date +%s) + SSH_RETRY )); [[ $end -le $DEADLINE ]] || end=$DEADLINE
+  until "$@"; do
+    [[ $(date +%s) -lt $end ]] || die "Gave up: $what kept failing."
+    echo "Failed: $what. Trying again."; sleep "$POLL"
+  done
+}
 
 # On the RENTED machine only, over ssh. A systemd reload there can cut a running container off from the GPU.
 # NVIDIA's documented workaround: let Docker manage cgroups itself.
@@ -278,11 +297,15 @@ REMOTE
 
 say "4/6 Running the benchmark (safe to lose the connection)"
 prevent_gpu_loss || printf '\033[1;33mWARNING:\033[0m the Docker setting that protects the GPU connection was not applied. Carrying on without it.\n'
-rsh mkdir -p vllm-bench
-scp -q "${SSHO[@]}" "$HERE/bench.sh" "$HERE/summarize.py" "ubuntu@$IP:vllm-bench/"
+patiently "making the folder" rsh mkdir -p vllm-bench
+patiently "copying the scripts" scp -q "${SSHO[@]}" "$HERE/bench.sh" "$HERE/summarize.py" "ubuntu@$IP:vllm-bench/"
 ARGS=(--label "$LABEL" --price "$PRICE" --out out --max-minutes "$MAX_MIN")
 [[ -z "$FS" ]] || ARGS+=(--model-dir "/lambda/nfs/$FS/vllm-models")
-rsh "cd vllm-bench && nohup setsid bash -c 'bash bench.sh \"\$@\"; echo \$? > exit-code' _ $(printf '%q ' "${ARGS[@]}" "${PASS[@]}") > run.log 2>&1 & exit 0"
+# Safe to repeat: only one call can ever make the folder "started", and only that call starts bench.sh.
+# So if the answer is lost, the next try sees that it's already running. run.log appears when it really started.
+patiently "starting the benchmark" rsh "cd vllm-bench || exit 1
+if mkdir started 2>/dev/null; then nohup setsid bash -c 'bash bench.sh \"\$@\"; echo \$? > exit-code' _ $(printf '%q ' "${ARGS[@]}" "${PASS[@]}") > run.log 2>&1 & fi
+for i in 1 2 3 4 5; do [ ! -e run.log ] || exit 0; sleep 1; done; exit 1"
 SEEN=0 RC=""
 # Print the log lines not shown yet. A line still being written waits for its end, unless called with "all".
 show_log() {
