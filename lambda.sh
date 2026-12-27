@@ -154,6 +154,9 @@ esac; done
 [[ "$MAX_MIN" =~ ^[1-9][0-9]*$ ]] || die "--max-minutes must be a whole number"
 [[ ${#PASS[@]} -gt 0 && "${PASS[-1]}" =~ ^[1-9][0-9]*$ ]] || die "end the command with the user counts, e.g. 1 10 25 50"
 # These would only be refused on the rented machine, after paying for its start.
+if [[ ${#PASS[@]} -ge 2 ]]; then case "${PASS[-2]}" in   # that last number belongs to the option, so the user counts are missing
+  --gpus|--copies|--max-temp|--profile|--model|--serve-arg|--image) die "end the command with the user counts, e.g. 1 10 25 50";;
+esac; fi
 for i in "${!PASS[@]}"; do case "${PASS[i]}" in
   --copies) COPIES="${PASS[i+1]:-}"; [[ "$COPIES" =~ ^[1-9][0-9]*$ ]] || die "--copies must be a whole number";;
   --gpus) GPUS="${PASS[i+1]:-}"; [[ "$GPUS" =~ ^[1-9][0-9]*$ ]] || die "--gpus must be a whole number";;
@@ -226,7 +229,8 @@ finish() {
       echo "Terminated. Billing has stopped."; stop_watchdog
     else warn_billing "Machine $ID."; rc=1; fi
   fi
-  if [[ -s "$OUT/result.json" ]]; then echo "Results: $OUT"; cat "$OUT/summary.md"; else echo "No results came back."; [[ $rc -ne 0 ]] || rc=1; fi
+  if [[ -s "$OUT/result.json" ]]; then echo "Results: $OUT"; cat "$OUT/summary.md"; elif [[ -s "$OUT/docker.txt" ]]; then echo "No result.json. What was saved (raw files, logs, docker.txt): $OUT"; [[ $rc -ne 0 ]] || rc=1
+  else echo "No results came back."; [[ $rc -ne 0 ]] || rc=1; fi
   exit $rc
 }
 trap finish EXIT

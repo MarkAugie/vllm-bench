@@ -98,7 +98,11 @@ ok "GPU IDs: in docker.txt and nowhere else" '[[ $(grep -cE "^[01], GPU-0000000[
 reset; FAKE_NO_IDS=1 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "GPU IDs not available: says so, carries on" '[[ $rc == 0 ]] && grep -q "nvidia-smi couldn.t give them" results/*/docker.txt'
 reset; FAKE_REASON=none ./bench.sh --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
-ok "driver can't give the reasons: the rest stays" '[[ $rc == 0 ]] && jq -e ".runs[0]|(has(\"heat_slowdown_pct\")|not) and .peak_mem_gb==29.3 and .max_temp_c==61 and .avg_watts==250" results/*/result.json && grep -q "Heat check" a.log'
+ok "driver can't give the reasons: the rest stays" '[[ $rc == 0 ]] && jq -e ".runs[0]|(has(\"heat_slowdown_pct\")|not) and .peak_mem_gb==29.3 and .max_temp_c==61 and .avg_watts==250" results/*/result.json && grep -q "Heat check" a.log && grep -q "can.t tell whether a card is slowed" a.log'
+reset; FAKE_NO_FIELD=throttle ./bench.sh --quick --profile chat 1 > a.log 2>&1
+ok "driver with only the new field name: works" 'jq -e ".runs[0].heat_slowdown_pct==0" results/*/result.json'
+reset; FAKE_GPUS=2 FAKE_TEMP1=87 ./bench.sh --gpus 1 --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "a hot card that isn't used doesn't stop the run" '[[ $rc == 0 ]] && grep -q "hottest card reached 61 C" a.log'
 reset; ./bench.sh --max-temp hot 1 > a.log 2>&1; ok "--max-temp needs a number" '[[ $? != 0 ]] && grep -q "must be a whole number" a.log'
 
 gone() { [[ $(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq '.data|length') == 0 ]]; }
@@ -114,6 +118,9 @@ ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
 refuses() { reset; echo 2 > "$FAKE/gpus"; ./lambda.sh run "$@" 1 > a.log 2>&1; [[ $? != 0 ]] && ! grep -q /launch "$FAKE/api.log"; }
 ok "wrong options: refused before renting"  'refuses --copies 3 && grep -q "fit: 2 GPU" a.log && refuses --gpus 1 --copies 2 && refuses --gpus 4 && refuses --copies x && refuses --copies 0 && refuses --max-temp hot && refuses --max-temp 9999'
+ok "user counts forgotten: refused before renting" 'reset; for o in "--copies 2" "--gpus 1" "--copies 2 --quick --max-temp 85"; do ./lambda.sh run $o > a.log 2>&1 && false; grep -q "end the command with the user counts" a.log || break; done; [[ "$o" == *85 ]] && grep -q "end the command" a.log && ! grep -q /launch "$FAKE/api.log"'
+reset; FAKE_GPUS=2 FAKE_TEMP1=87 ./lambda.sh run --copies 2 --max-temp 85 --quick 1 2 > a.log 2>&1; rc=$?
+ok "rented card too hot: files come home, terminated" '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Card 1 reached 87 C" a.log && grep -q "No result.json. What was saved" a.log && ! grep -q "No results came back" a.log && grep -q fake-uuid results/*/docker.txt && ls results/*/raw/gpu-chat-1.csv && ! grep -q fake-uuid a.log'
 reset; echo 2 > "$FAKE/gpus"; FAKE_GPUS=2 ./lambda.sh run --copies 2 --quick --profile chat 1 > a.log 2>&1
 ok "rented, two copies without a label: own name" 'jq -e ".label|endswith(\", 2 copies\")" results/*/result.json && gone'
 reset; FAKE_GPUS=2 ./lambda.sh run --label "2x H100, a copy on each" --copies 2 --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?

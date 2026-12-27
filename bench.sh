@@ -269,13 +269,16 @@ counters() {   # only a complete answer gets the real file name
   else rm -f "$OUT/raw/$1.part"; echo "Could not read the counters of each copy ($1)."; fi
 }
 # The card's own reasons for running slower (heat, power and so on), if this driver can tell. An unknown field would cost us all the others.
-FIELDS=index,memory.used,temperature.gpu,power.draw,utilization.gpu REASONS=clocks.sm,clocks_throttle_reasons.active
-[[ "$(nvidia-smi --query-gpu=$REASONS --format=csv,noheader,nounits 2>/dev/null)" != *", 0x"* ]] || FIELDS+=",$REASONS"
+FIELDS=index,memory.used,temperature.gpu,power.draw,utilization.gpu
+for reasons in clocks.sm,clocks_throttle_reasons.active clocks.sm,clocks_event_reasons.active; do     # the old name and the new one
+  if [[ "$(nvidia-smi --query-gpu=$reasons --format=csv,noheader,nounits 2>/dev/null)" == *", 0x"* ]]; then FIELDS+=",$reasons"; break; fi
+done
+[[ "$FIELDS" == *reasons* ]] || echo "This driver can't tell whether a card is slowed by heat, so the results won't say."
 FIRST=1
 too_hot() {   # stops only after the first test. Later it warns, because then most of the run is already paid for.
   local hot
   [[ -n "$MAX_TEMP" ]] || return 0
-  hot=$(awk -F', *' 'NF>=5 && $3 ~ /^[0-9]+$/ && $3+0>m {m=$3+0; c=$1} END {if (m) print m, c}' "$1")
+  hot=$(awk -F', *' -v n="$GPUS" 'NF>=5 && $1+0<n && $3 ~ /^[0-9]+$/ && $3+0>m {m=$3+0; c=$1} END {if (m) print m, c}' "$1")
   [[ -n "$hot" ]] || { echo "Could not read the cards' temperature, so there is no heat check for this test."; FIRST=0; return 0; }
   if [[ $FIRST -eq 0 ]]; then
     [[ "${hot% *}" -lt "$MAX_TEMP" ]] || echo "WARNING: card ${hot#* } reached ${hot% *} C in this test (the limit is ${MAX_TEMP} C). It may be slowing itself down."
