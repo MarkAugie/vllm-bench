@@ -82,7 +82,7 @@ GPUS="${GPUS:-$GPU_COUNT}"
 [[ "$COPIES" =~ ^[1-9][0-9]*$ && "$COPIES" -le "$GPUS" && $((GPUS % COPIES)) -eq 0 ]] || die "--copies $COPIES doesn't fit: ${GPUS} GPU(s) can't be shared equally between that many copies."
 PARALLEL=(--tensor-parallel-size "$((GPUS / COPIES))"); [[ "$COPIES" -eq 1 ]] || PARALLEL+=(--data-parallel-size "$COPIES")
 WSL=0; grep -qi microsoft /proc/version 2>/dev/null && WSL=1
-LABEL="${LABEL:-${GPUS}x ${GPU_NAME}}"
+if [[ -z "$LABEL" ]]; then LABEL="${GPUS}x ${GPU_NAME}"; [[ "$COPIES" -eq 1 ]] || LABEL+=", ${COPIES} copies"; fi   # its own name, so it can't replace a split run
 echo "GPU: ${GPU_COUNT}x ${GPU_NAME} | driver ${DRIVER} | using ${GPUS} | copies of the model: ${COPIES} | WSL: ${WSL}"
 if [[ "$USED" -gt 4000 && $FORCE -eq 0 ]]; then
   die "${USED} MiB of GPU memory is already in use. Unload the model in LM Studio (or stop the other job), then try again. --force skips this check."
@@ -152,7 +152,7 @@ trap 'echo "Stopping..."; exit 130' INT TERM
 trap 'exit 141' PIPE
 # Bash waits for the current command before it obeys a signal, so the timer also removes the container.
 ( sleep $((MAX_MIN * ${MINUTE:-60})); echo "Time limit of ${MAX_MIN} minutes reached."; kill -TERM "$MAIN"
-  "${DOCKER[@]}" rm -f "$NAME" >/dev/null 2>&1 ) & TIMER=$!
+  "${DOCKER[@]}" rm -f "$NAME" "$NAME-cuda" >/dev/null 2>&1 ) & TIMER=$!
 
 # ---------- 2. software and model ----------
 say "2/5 Getting vLLM (Docker image)"
@@ -162,8 +162,9 @@ DIGEST=$("${DOCKER[@]}" image inspect --format '{{if .RepoDigests}}{{index .Repo
 # On machines with linked cards, CUDA answers 802 ("system not yet initialized") until NVIDIA's Fabric Manager is ready.
 # Asks the driver itself, so the CUDA version in the image doesn't matter. Only reads, changes nothing on the machine.
 cuda_code() {
-  timeout 60 "${DOCKER[@]}" run --rm --name "$NAME-cuda" --gpus all --entrypoint python3 "$IMAGE" \
-    -c 'import ctypes; print(ctypes.CDLL("libcuda.so.1").cuInit(0))' 2>/dev/null | tail -n 1
+  # The first timeout runs in the container and ends a stuck check. The outer one is for Docker itself. KILL, because TERM can be ignored.
+  timeout -s KILL "${CUDA_TRY:-90}" "${DOCKER[@]}" run --rm --name "$NAME-cuda" --gpus all --entrypoint timeout "$IMAGE" -s KILL 60 \
+    python3 -c 'import ctypes; print(ctypes.CDLL("libcuda.so.1").cuInit(0))' 2>/dev/null | tail -n 1
   "${DOCKER[@]}" rm -f "$NAME-cuda" >/dev/null 2>&1 || true
 }
 fabric_details() {
@@ -183,8 +184,8 @@ while CODE=$(cuda_code) || true; [[ "$CODE" == 802 ]]; do
   fi
   sleep 10; printf '.'
 done
-if [[ $WAITED -eq 1 ]]; then echo " CUDA is ready after $(( $(date +%s) - WAIT_FROM ))s." | tee -a "$OUT/docker.txt"
-elif [[ "$CODE" != 0 ]]; then echo "Could not check CUDA first (answer: ${CODE:-none}). Carrying on."; fi
+if [[ "$CODE" != 0 ]]; then echo "Could not check CUDA first (answer: ${CODE:-none}). Carrying on." | tee -a "$OUT/docker.txt"
+elif [[ $WAITED -eq 1 ]]; then echo " CUDA is ready after $(( $(date +%s) - WAIT_FROM ))s." | tee -a "$OUT/docker.txt"; fi
 
 say "3/5 Getting the model (skipped if it's already in $MODEL_DIR)"
 T0=$(date +%s)
@@ -251,7 +252,11 @@ fi
 # ---------- 4. measure ----------
 say "5/5 Measuring"
 # With several copies, vLLM counts the finished requests of each one. The count before and after a test shows how they were shared.
-counters() { [[ "$COPIES" -eq 1 ]] || curl -fsS -m 10 "http://127.0.0.1:${PORT}/metrics" > "$OUT/raw/$1.txt" 2>/dev/null || echo "Could not read the counters of each copy ($1)."; }
+counters() {   # only a complete answer gets the real file name
+  [[ "$COPIES" -gt 1 ]] || return 0
+  if curl -fsS -m 10 "http://127.0.0.1:${PORT}/metrics" > "$OUT/raw/$1.part" 2>/dev/null; then mv "$OUT/raw/$1.part" "$OUT/raw/$1.txt"
+  else rm -f "$OUT/raw/$1.part"; echo "Could not read the counters of each copy ($1)."; fi
+}
 for profile in "${PROFILES[@]}"; do
   if [[ $profile == chat ]]; then PREFIX=0; IN=1000; OUTLEN=250; else PREFIX=6000; IN=2000; OUTLEN=400; fi
   for u in "${USERS[@]}"; do

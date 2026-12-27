@@ -44,19 +44,23 @@ def gpu_stats(path):
 
 
 def per_copy(name):
-    """Requests each copy of the model finished during one test (with the benchmark's warm-ups), from vLLM's own counters.
-    None when a counter is missing. Never a guess."""
+    """Requests each copy of the model finished during one test (with the benchmark's own warm-ups), from vLLM's counters.
+    Aborted and failed ones don't count. None when a counter is missing or makes no sense. Never a guess."""
     def read(when):
         path, found = out / "raw" / f"{when}-{name}.txt", {}
-        for line in path.read_text().splitlines() if path.exists() else []:
+        for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
             m = re.match(r'vllm:request_success_total\{(?:.*,)?engine="(\d+)".*\} (\S+)$', line)
-            if m:
+            if m and re.search(r'finished_reason="(stop|length)"', line):
                 found[int(m[1])] = found.get(int(m[1]), 0) + float(m[2])
         return found
-    before, after = read("before"), read("after")
-    if a.copies < 2 or not sorted(before) == sorted(after) == list(range(a.copies)):
+    try:
+        before, after = read("before"), read("after")
+        if a.copies < 2 or not sorted(before) == sorted(after) == list(range(a.copies)):
+            return None
+        done = [round(after[i] - before[i]) for i in range(a.copies)]
+    except (ValueError, OverflowError, OSError):    # not a number, infinite, or not readable
         return None
-    return [round(after[i] - before[i]) for i in range(a.copies)]
+    return done if min(done) >= 0 else None         # lower than before: the server was restarted
 
 
 # vLLM kernels that calculate in 4 bits on the card itself. From the source of vLLM 0.35.0 and of the image in

@@ -172,7 +172,12 @@ if [[ -z "$SSHKEY" ]]; then
   KEYS=$(api GET /ssh-keys | jq -r '.data[].name'); [[ $(grep -c . <<<"$KEYS") -eq 1 ]] || die "Say which SSH key with --ssh-key. You have: $(xargs <<<"$KEYS")"
   SSHKEY=$KEYS
 fi
-LABEL="${LABEL:-Lambda $(jq -r '.instance_type.description // .instance_type.name' <<<"$INFO")}"
+if [[ -z "$LABEL" ]]; then
+  LABEL="Lambda $(jq -r '.instance_type.description // .instance_type.name' <<<"$INFO")"
+  for i in "${!PASS[@]}"; do   # its own name, so it can't replace a split run
+    if [[ "${PASS[i]}" == --copies && "${PASS[i+1]:-1}" != 1 ]]; then LABEL+=", ${PASS[i+1]} copies"; fi
+  done
+fi
 printf '%s in %s at $%s/hour.  Most this can cost (%s minutes): $%s plus tax\n' "$TYPE" "$REGION" "$PRICE" "$MAX_MIN" "$(jq -n "($CENTS*$MAX_MIN/60|ceil)/100")"
 if [[ "${ASSUME_YES:-}" != 1 ]]; then read -rp "Type yes to rent it: " a; [[ "$a" == yes ]] || die "Nothing rented."; fi
 
