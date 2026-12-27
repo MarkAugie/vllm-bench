@@ -9,7 +9,7 @@ set -Eeuo pipefail
 
 MODEL="meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 IMAGE="vllm/vllm-openai:muse-glimmer-15"
-LABEL="" ; PRICE="" ; PROFILE="both" ; OUT="" ; GPUS="" ; MAX_MIN=120 ; FORCE=0 ; QUICK=0
+LABEL="" ; PRICE="" ; PROFILE="both" ; OUT="" ; GPUS="" ; COPIES=1 ; MAX_MIN=120 ; MAX_TEMP="" ; FORCE=0 ; QUICK=0
 MODEL_DIR="${HOME}/vllm-models"
 MEM_UTIL="0.90" ; CTX=16384 ; PORT=8000 ; SERVE_ARGS=()
 NAME="vllm-bench"
@@ -28,9 +28,13 @@ Options
   --model REPO         Hugging Face model (default Muse Glimmer 1.5 30B, NVFP4 4-bit)
   --model-dir DIR      where the model is kept (default ~/vllm-models). Put this on
                        persistent storage to download it only once.
-  --gpus N             GPUs to split the model across (default: all in the machine)
+  --gpus N             GPUs to use (default: all in the machine). The model is split across them.
+  --copies N           run N separate copies of the model and share the GPUs between them
+                       (default 1). On 2 GPUs, --copies 2 puts a whole copy on each.
   --price X            dollars per hour, to work out cost per million tokens
   --max-minutes N      stop everything after N minutes (default 120)
+  --max-temp C         stop after the first test if a card reached C degrees in it: a badly
+                       cooled card slows itself down, and then the results say little (default: off)
   --quick              small, fast check that everything works (not for publishing)
   --serve-arg ARG      extra argument for "vllm serve" (repeat as needed)
   --image TAG          vLLM Docker image
@@ -49,8 +53,10 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --model) need "$@"; MODEL="$2"; shift 2;;
   --model-dir) need "$@"; MODEL_DIR="$2"; shift 2;;
   --gpus) need "$@"; GPUS="$2"; shift 2;;
+  --copies) need "$@"; COPIES="$2"; shift 2;;
   --price) need "$@"; PRICE="$2"; shift 2;;
   --max-minutes) need "$@"; MAX_MIN="$2"; shift 2;;
+  --max-temp) need "$@"; MAX_TEMP="$2"; shift 2;;
   --serve-arg) need "$@"; SERVE_ARGS+=("$2"); shift 2;;
   --image) need "$@"; IMAGE="$2"; shift 2;;
   --out) need "$@"; OUT="$2"; shift 2;;
@@ -63,6 +69,7 @@ esac; done
 [[ ${#USERS[@]} -gt 0 ]] || { usage; die "give at least one user count at the end, e.g. 1 10 25 50"; }
 case "$PROFILE" in chat) PROFILES=(chat);; agent) PROFILES=(agent);; both) PROFILES=(chat agent);; *) die "--profile is chat, agent or both";; esac
 [[ "$MAX_MIN" =~ ^[1-9][0-9]*$ ]] || die "--max-minutes must be a whole number"
+[[ -z "$MAX_TEMP" || "$MAX_TEMP" =~ ^[1-9][0-9]{1,2}$ ]] || die "--max-temp must be a whole number of degrees C, like 85"
 [[ -z "$PRICE" || "$PRICE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--price must be a number like 1.99"
 MAX_USERS=$(printf '%s\n' "${USERS[@]}" | sort -n | tail -1)
 
@@ -76,9 +83,11 @@ DRIVER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | sed -n 1p
 USED=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
 GPUS="${GPUS:-$GPU_COUNT}"
 [[ "$GPUS" =~ ^[1-9][0-9]*$ && "$GPUS" -le "$GPU_COUNT" ]] || die "--gpus $GPUS, but this machine has $GPU_COUNT"
+[[ "$COPIES" =~ ^[1-9][0-9]*$ && "$COPIES" -le "$GPUS" && $((GPUS % COPIES)) -eq 0 ]] || die "--copies $COPIES doesn't fit: ${GPUS} GPU(s) can't be shared equally between that many copies."
+PARALLEL=(--tensor-parallel-size "$((GPUS / COPIES))"); [[ "$COPIES" -eq 1 ]] || PARALLEL+=(--data-parallel-size "$COPIES")
 WSL=0; grep -qi microsoft /proc/version 2>/dev/null && WSL=1
-LABEL="${LABEL:-${GPUS}x ${GPU_NAME}}"
-echo "GPU: ${GPU_COUNT}x ${GPU_NAME} | driver ${DRIVER} | using ${GPUS} | WSL: ${WSL}"
+if [[ -z "$LABEL" ]]; then LABEL="${GPUS}x ${GPU_NAME}"; [[ "$COPIES" -eq 1 ]] || LABEL+=", ${COPIES} copies"; fi   # its own name, so it can't replace a split run
+echo "GPU: ${GPU_COUNT}x ${GPU_NAME} | driver ${DRIVER} | using ${GPUS} | copies of the model: ${COPIES} | WSL: ${WSL}"
 if [[ "$USED" -gt 4000 && $FORCE -eq 0 ]]; then
   die "${USED} MiB of GPU memory is already in use. Unload the model in LM Studio (or stop the other job), then try again. --force skips this check."
 fi
@@ -125,7 +134,13 @@ systemd_reloads() {
     grep -i 'reload' <<<"$log" || echo "none found (without sudo, some of the journal can be hidden)"
   else echo "the journal can't be read here"; fi
 }
-docker_details > "$OUT/docker.txt" || true
+# Which cards these are, so the maker or the rental company can find a bad one. Only here: never in result.json, the summary or on the screen.
+gpu_ids() {
+  local ids
+  echo; echo "GPU index, UUID, serial number, PCI address (don't publish):"
+  if ids=$(nvidia-smi --query-gpu=index,uuid,serial,pci.bus_id --format=csv,noheader 2>/dev/null) && [[ -n "$ids" ]]; then echo "$ids"; else echo "nvidia-smi couldn't give them"; fi
+}
+{ docker_details; gpu_ids; } > "$OUT/docker.txt" || true
 
 # ---------- always clean up ----------
 SAMPLER="" ; TIMER="" ; MAIN=$$
@@ -147,12 +162,41 @@ trap 'echo "Stopping..."; exit 130' INT TERM
 trap 'exit 141' PIPE
 # Bash waits for the current command before it obeys a signal, so the timer also removes the container.
 ( sleep $((MAX_MIN * ${MINUTE:-60})); echo "Time limit of ${MAX_MIN} minutes reached."; kill -TERM "$MAIN"
-  "${DOCKER[@]}" rm -f "$NAME" >/dev/null 2>&1 ) & TIMER=$!
+  "${DOCKER[@]}" rm -f "$NAME" "$NAME-cuda" >/dev/null 2>&1 ) & TIMER=$!
 
 # ---------- 2. software and model ----------
 say "2/5 Getting vLLM (Docker image)"
 "${DOCKER[@]}" pull -q "$IMAGE"
 DIGEST=$("${DOCKER[@]}" image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$IMAGE")
+
+# On machines with linked cards, CUDA answers 802 ("system not yet initialized") until NVIDIA's Fabric Manager is ready.
+# Asks the driver itself, so the CUDA version in the image doesn't matter. Only reads, changes nothing on the machine.
+cuda_code() {
+  # The first timeout runs in the container and ends a stuck check. The outer one is for Docker itself. KILL, because TERM can be ignored.
+  timeout -s KILL "${CUDA_TRY:-90}" "${DOCKER[@]}" run --rm --name "$NAME-cuda" --gpus all --entrypoint timeout "$IMAGE" -s KILL 60 \
+    python3 -c 'import ctypes; print(ctypes.CDLL("libcuda.so.1").cuInit(0))' 2>/dev/null | tail -n 1
+  "${DOCKER[@]}" rm -f "$NAME-cuda" >/dev/null 2>&1 || true
+}
+fabric_details() {
+  echo; echo "CUDA answered 802 (system not yet initialized). $1:"
+  systemctl status nvidia-fabricmanager --no-pager -l 2>&1 | tail -n 25
+  nvidia-smi -q 2>/dev/null | grep -i -A 3 'fabric' || echo "nvidia-smi says nothing about the fabric"
+}
+WAIT_FROM=$(date +%s); WAITED=0
+while CODE=$(cuda_code) || true; [[ "$CODE" == 802 ]]; do
+  if [[ $WAITED -eq 0 ]]; then
+    fabric_details "NVIDIA Fabric Manager at the first try" >> "$OUT/docker.txt" || true
+    echo "CUDA isn't ready on this machine yet (error 802). Trying for up to ${CUDA_WAIT:-180} seconds."; WAITED=1
+  fi
+  if [[ $(( $(date +%s) - WAIT_FROM )) -ge ${CUDA_WAIT:-180} ]]; then
+    fabric_details "NVIDIA Fabric Manager at the last try" >> "$OUT/docker.txt" || true
+    die "CUDA doesn't work on this machine (error 802, system not yet initialized). That is a problem with the machine, usually NVIDIA's Fabric Manager, not with vLLM or the model. Details: docker.txt in the results folder."
+  fi
+  sleep 10; printf '.'
+done
+if [[ -z "$CODE" ]]; then echo "Could not check CUDA first (no answer). Carrying on." | tee -a "$OUT/docker.txt"
+elif [[ "$CODE" != 0 ]]; then echo "CUDA answered error $CODE in the first check. Carrying on." | tee -a "$OUT/docker.txt"
+elif [[ $WAITED -eq 1 ]]; then echo " CUDA is ready after $(( $(date +%s) - WAIT_FROM ))s." | tee -a "$OUT/docker.txt"; fi
 
 say "3/5 Getting the model (skipped if it's already in $MODEL_DIR)"
 T0=$(date +%s)
@@ -189,7 +233,7 @@ launch_server() {   # returns 3 when the server died after losing the GPU, 1 whe
   "${DOCKER[@]}" run -d --name "$NAME" --gpus all --ipc=host -p "127.0.0.1:${PORT}:8000" \
     ${ENVS[@]+"${ENVS[@]}"} -e HF_HUB_OFFLINE=1 \
     -v "$MODEL_DIR:/root/.cache/huggingface" -v "$OUT/raw:/results" "$IMAGE" \
-    "$MODEL" --served-model-name bench --tensor-parallel-size "$GPUS" \
+    "$MODEL" --served-model-name bench "${PARALLEL[@]}" \
     --max-model-len "$CTX" --max-num-seqs "$(( MAX_USERS > 64 ? MAX_USERS : 64 ))" \
     --gpu-memory-utilization "$MEM_UTIL" --limit-mm-per-prompt '{"image":0,"video":0}' \
     ${SERVE_ARGS[@]+"${SERVE_ARGS[@]}"} "$@" >/dev/null 2> "$OUT/server.log" || { cat "$OUT/server.log" >&2; return 1; }
@@ -218,6 +262,31 @@ fi
 
 # ---------- 4. measure ----------
 say "5/5 Measuring"
+# With several copies, vLLM counts the finished requests of each one. The count before and after a test shows how they were shared.
+counters() {   # only a complete answer gets the real file name
+  [[ "$COPIES" -gt 1 ]] || return 0
+  if curl -fsS -m 10 "http://127.0.0.1:${PORT}/metrics" > "$OUT/raw/$1.part" 2>/dev/null; then mv "$OUT/raw/$1.part" "$OUT/raw/$1.txt"
+  else rm -f "$OUT/raw/$1.part"; echo "Could not read the counters of each copy ($1)."; fi
+}
+# The card's own reasons for running slower (heat, power and so on), if this driver can tell. An unknown field would cost us all the others.
+FIELDS=index,memory.used,temperature.gpu,power.draw,utilization.gpu
+for reasons in clocks.sm,clocks_throttle_reasons.active clocks.sm,clocks_event_reasons.active; do     # the old name and the new one
+  if [[ "$(nvidia-smi --query-gpu=$reasons --format=csv,noheader,nounits 2>/dev/null)" == *", 0x"* ]]; then FIELDS+=",$reasons"; break; fi
+done
+[[ "$FIELDS" == *reasons* ]] || echo "This driver can't tell whether a card is slowed by heat, so the results won't say."
+FIRST=1
+too_hot() {   # stops only after the first test. Later it warns, because then most of the run is already paid for.
+  local hot
+  [[ -n "$MAX_TEMP" ]] || return 0
+  hot=$(awk -F', *' -v n="$GPUS" 'NF>=5 && $1+0<n && $3 ~ /^[0-9]+$/ && $3+0>m {m=$3+0; c=$1} END {if (m) print m, c}' "$1")
+  [[ -n "$hot" ]] || { echo "Could not read the cards' temperature, so there is no heat check for this test."; FIRST=0; return 0; }
+  if [[ $FIRST -eq 0 ]]; then
+    [[ "${hot% *}" -lt "$MAX_TEMP" ]] || echo "WARNING: card ${hot#* } reached ${hot% *} C in this test (the limit is ${MAX_TEMP} C). It may be slowing itself down."
+    return 0
+  fi
+  [[ "${hot% *}" -lt "$MAX_TEMP" ]] || die "Card ${hot#* } reached ${hot% *} C in the first test (the limit is ${MAX_TEMP} C). It is probably badly cooled and slows itself down, so this machine can't give a fair result. The measurements so far are in raw/ in the results folder."
+  echo "Heat check: the hottest card reached ${hot% *} C, below ${MAX_TEMP} C."; FIRST=0
+}
 for profile in "${PROFILES[@]}"; do
   if [[ $profile == chat ]]; then PREFIX=0; IN=1000; OUTLEN=250; else PREFIX=6000; IN=2000; OUTLEN=400; fi
   for u in "${USERS[@]}"; do
@@ -225,8 +294,9 @@ for profile in "${PROFILES[@]}"; do
     if [[ $QUICK -eq 1 ]]; then n=$(( u > 2 ? u : 2 )); OUTLEN=64; fi
     f="${profile}-${u}"
     echo "--- $profile, $u at once ($n requests)"
-    nvidia-smi --query-gpu=index,memory.used,temperature.gpu,power.draw,utilization.gpu \
+    nvidia-smi --query-gpu="$FIELDS" \
       --format=csv,noheader,nounits -l 1 > "$OUT/raw/gpu-$f.csv" 2>/dev/null & SAMPLER=$!
+    counters "before-$f"
     # A different seed for each run, or the prompts repeat and vLLM answers from its prefix cache.
     "${DOCKER[@]}" exec "$NAME" vllm bench serve --backend openai --base-url http://127.0.0.1:8000 \
       --endpoint /v1/completions --model "$MODEL" --served-model-name bench \
@@ -236,9 +306,11 @@ for profile in "${PROFILES[@]}"; do
       --save-result --result-dir /results --result-filename "$f.json" --disable-tqdm > "$OUT/raw/$f.log" 2>&1 \
       || { tail -20 "$OUT/raw/$f.log" >&2; die "the $f run failed"; }
     kill "$SAMPLER" 2>/dev/null || true; wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
+    counters "after-$f"
+    too_hot "$OUT/raw/gpu-$f.csv"
     # Rewritten after every step, so a run cut short still leaves usable results.
     python3 "$HERE/summarize.py" "$OUT" --label "$LABEL" --model "$MODEL" --image "${DIGEST:-$IMAGE}" \
-      --gpu "$GPU_NAME" --gpus "$GPUS" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" --retries "$RETRIES" \
+      --gpu "$GPU_NAME" --gpus "$GPUS" --copies "$COPIES" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" --retries "$RETRIES" --max-temp "${MAX_TEMP:-0}" \
       --load-seconds "$LOAD_SECONDS" --download-seconds "$DL_SECONDS"
   done
 done

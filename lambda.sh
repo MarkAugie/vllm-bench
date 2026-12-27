@@ -143,7 +143,7 @@ case "$CMD" in
   *) usage; die "unknown command $CMD";;
 esac
 
-TYPE=gpu_1x_a100_sxm4 REGION="" FS="" SSHKEY="" IDENT="" MAX_MIN=120 LABEL="" PASS=()
+TYPE=gpu_1x_a100_sxm4 REGION="" FS="" SSHKEY="" IDENT="" MAX_MIN=120 LABEL="" PASS=() COPIES="" GPUS=""
 while [[ $# -gt 0 ]]; do case "$1" in
   --type) TYPE="${2:?}"; shift 2;; --region) REGION="${2:?}"; shift 2;;
   --filesystem) FS="${2:?}"; shift 2;; --ssh-key) SSHKEY="${2:?}"; shift 2;;
@@ -153,12 +153,26 @@ while [[ $# -gt 0 ]]; do case "$1" in
 esac; done
 [[ "$MAX_MIN" =~ ^[1-9][0-9]*$ ]] || die "--max-minutes must be a whole number"
 [[ ${#PASS[@]} -gt 0 && "${PASS[-1]}" =~ ^[1-9][0-9]*$ ]] || die "end the command with the user counts, e.g. 1 10 25 50"
+# These would only be refused on the rented machine, after paying for its start.
+if [[ ${#PASS[@]} -ge 2 ]]; then case "${PASS[-2]}" in   # that last number belongs to the option, so the user counts are missing
+  --gpus|--copies|--max-temp|--profile|--model|--serve-arg|--image) die "end the command with the user counts, e.g. 1 10 25 50";;
+esac; fi
+for i in "${!PASS[@]}"; do case "${PASS[i]}" in
+  --copies) COPIES="${PASS[i+1]:-}"; [[ "$COPIES" =~ ^[1-9][0-9]*$ ]] || die "--copies must be a whole number";;
+  --gpus) GPUS="${PASS[i+1]:-}"; [[ "$GPUS" =~ ^[1-9][0-9]*$ ]] || die "--gpus must be a whole number";;
+  --max-temp) [[ "${PASS[i+1]:-}" =~ ^[1-9][0-9]{1,2}$ ]] || die "--max-temp must be a whole number of degrees C, like 85";;
+esac; done
 [[ -t 0 || "${ASSUME_YES:-}" == 1 ]] || die "Run this in a terminal: it asks before it spends money."
 load_key
 
 say "1/6 Finding a machine"
 INFO=$(api GET /instance-types | jq -ec --arg t "$TYPE" '.data[$t]') || die "Lambda has no instance type $TYPE. Try ./lambda.sh list"
 CENTS=$(jq -r .instance_type.price_cents_per_hour <<<"$INFO"); PRICE=$(jq -n "$CENTS/100")
+HAS=$(jq -r '.instance_type.specs.gpus // empty' <<<"$INFO")      # not told? then bench.sh checks it on the machine
+if [[ "$HAS" =~ ^[1-9][0-9]*$ ]]; then
+  [[ "${GPUS:-1}" -le "$HAS" ]] || die "--gpus $GPUS, but $TYPE has $HAS. Nothing rented."
+  [[ $(( ${GPUS:-$HAS} % ${COPIES:-1} )) -eq 0 ]] || die "--copies $COPIES doesn't fit: ${GPUS:-$HAS} GPU(s) can't be shared equally between that many copies. Nothing rented."
+fi
 if [[ -n "$FS" ]]; then
   FSR=$( (api GET /filesystems 2>/dev/null || api GET /file-systems) | jq -er --arg n "$FS" '[.data[]|select(.name==$n)|.region.name][0] // empty') || die "No filesystem named $FS"
   [[ -z "$REGION" || "$REGION" == "$FSR" ]] || die "Filesystem $FS is in $FSR, so the machine must be there too."
@@ -172,7 +186,10 @@ if [[ -z "$SSHKEY" ]]; then
   KEYS=$(api GET /ssh-keys | jq -r '.data[].name'); [[ $(grep -c . <<<"$KEYS") -eq 1 ]] || die "Say which SSH key with --ssh-key. You have: $(xargs <<<"$KEYS")"
   SSHKEY=$KEYS
 fi
-LABEL="${LABEL:-Lambda $(jq -r '.instance_type.description // .instance_type.name' <<<"$INFO")}"
+if [[ -z "$LABEL" ]]; then
+  LABEL="Lambda $(jq -r '.instance_type.description // .instance_type.name' <<<"$INFO")"
+  [[ "${COPIES:-1}" == 1 ]] || LABEL+=", ${COPIES} copies"   # its own name, so it can't replace a split run
+fi
 printf '%s in %s at $%s/hour.  Most this can cost (%s minutes): $%s plus tax\n' "$TYPE" "$REGION" "$PRICE" "$MAX_MIN" "$(jq -n "($CENTS*$MAX_MIN/60|ceil)/100")"
 if [[ "${ASSUME_YES:-}" != 1 ]]; then read -rp "Type yes to rent it: " a; [[ "$a" == yes ]] || die "Nothing rented."; fi
 
@@ -212,7 +229,8 @@ finish() {
       echo "Terminated. Billing has stopped."; stop_watchdog
     else warn_billing "Machine $ID."; rc=1; fi
   fi
-  if [[ -s "$OUT/result.json" ]]; then echo "Results: $OUT"; cat "$OUT/summary.md"; else echo "No results came back."; [[ $rc -ne 0 ]] || rc=1; fi
+  if [[ -s "$OUT/result.json" ]]; then echo "Results: $OUT"; cat "$OUT/summary.md"; elif [[ -s "$OUT/docker.txt" ]]; then echo "No result.json. What was saved (raw files, logs, docker.txt): $OUT"; [[ $rc -ne 0 ]] || rc=1
+  else echo "No results came back."; [[ $rc -ne 0 ]] || rc=1; fi
   exit $rc
 }
 trap finish EXIT

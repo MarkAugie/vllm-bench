@@ -1,1 +1,1 @@
-Each run makes a folder here: `result.json`, `summary.md`, `server.log` and the raw files. They stay on your computer (git ignores them).
+Each run makes a folder here: `result.json`, `summary.md`, `server.log`, `docker.txt` and the raw files. They stay on your computer (git ignores them). `docker.txt` has the serial numbers of the GPUs, so don't share it publicly.

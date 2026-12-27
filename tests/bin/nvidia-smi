@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 q="$*"
 case "$q" in
-  *index,memory.used*) while :; do echo "0, 30000, 61, ${FAKE_POWER:-250.5}, 98"; sleep 1; done;;
+  *index,memory.used*) x=""; [[ "$q" != *_reasons* ]] || x=", 1500, ${FAKE_REASON:-0x0000000000000004}"      # 0x4: the normal power limit
+    echo x >> "$FAKE/samplers"; [[ $(wc -l < "$FAKE/samplers") -lt ${FAKE_HOT_FROM:-99} ]] || FAKE_TEMP1=88      # hot from the Nth test on
+    while :; do for i in $(seq 0 $((${FAKE_GPUS:-1} - 1))); do t=61; [[ $i != 1 ]] || t=${FAKE_TEMP1:-61}; echo "$i, 30000, $t, ${FAKE_POWER:-250.5}, 98$x"; done; sleep 1; done;;
+  *uuid,serial*) [[ -z "${FAKE_NO_IDS:-}" ]] || exit 6
+    for i in $(seq 0 $((${FAKE_GPUS:-1} - 1))); do echo "$i, GPU-0000000$i-fake-uuid, 165000000000$i, 00000000:0$i:00.0"; done;;
+  *_reasons*) [[ "${FAKE_REASON:-}" != none && "$q" != *"${FAKE_NO_FIELD:-nothing}"* ]] || { echo 'Field "clocks_throttle_reasons.active" is not a valid field to query.'; exit 2; }
+    echo "1500, 0x0000000000000000";;
   *memory.used*) echo "${FAKE_USED:-12}";;
   *driver_version*) echo "${FAKE_DRIVER:-580.95.05}";;
-  *=name*) echo "${FAKE_GPU:-NVIDIA A100-SXM4-40GB}";;
+  *=name*) for i in $(seq "${FAKE_GPUS:-1}"); do echo "${FAKE_GPU:-NVIDIA A100-SXM4-40GB}"; done;;
 esac

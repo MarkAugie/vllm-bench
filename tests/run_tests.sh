@@ -21,7 +21,7 @@ PY
 for port in 8000 8099; do ! (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "port $port is busy: stop what is using it first"; exit 1; }; done
 python3 "$TESTS/fake_lambda.py" 8099 & sleep 1
 bad=0; ok() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; bad=1; fi; }
-reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,lose-docker,key-in-env} results; }
+reset() { rm -rf "$FAKE"/{api.log,docker.log,remote,marlin,slow,stuck,lose-launch,odd-launch,refuse-launch,slow-list,hidden,gpu-lost,cuda-802,cuda-odd,cuda-stuck,gpus,samplers,crash,dead,restart-fails,etc,api-down,refuse-terminate,ssh-down,ssh-reset,ssh-seen,scp-fails,lose-start,lose-docker,key-in-env} results; }
 
 reset; ./bench.sh --label "Test card" --price 1.99 1 4 > a.log 2>&1; rc=$?
 R=$(ls -d results/*/ 2>/dev/null | head -1)
@@ -45,6 +45,21 @@ reset; FAKE_GPU="NVIDIA GeForce RTX 3090" FAKE_DRIVER=570.1 ./bench.sh 1 > a.log
 reset; t=$SECONDS; MINUTE=25 ./bench.sh --max-minutes 1 --profile chat 200 400 800 1600 3200 > a.log 2>&1; rc=$?
 ok "time limit interrupts a running test"   '[[ $rc != 0 && $((SECONDS-t)) -lt 60 && ! -f "$FAKE/server.pid" ]] && grep -q "Time limit" a.log'
 
+reset; FAKE_GPUS=2 ./bench.sh --copies 2 --quick --profile chat 1 4 > a.log 2>&1; rc=$?
+ok "two copies: one GPU each, requests per copy saved" '[[ $rc == 0 ]] && grep "^docker run -d" "$FAKE/docker.log" | grep -q -- "--tensor-parallel-size 1 --data-parallel-size 2 " && jq -e ".copies==2 and .gpus==2 and (.runs|length)==2 and all(.runs[]; .failed==0 and .peak_mem_gb==58.6 and (.requests_per_copy|length)==2 and (.requests_per_copy|add)>=.completed and (.requests_per_copy|add)<=.completed+3 and (.requests_per_copy|min)>0)" results/*/result.json && grep -q "2 separate copies" results/*/summary.md || { tail -20 a.log; false; }'
+rm results/*/raw/before-chat-4.txt; python3 summarize.py results/*/ --copies 2 --gpus 2
+ok "a counter is missing: not known, not a guess" 'jq -e ".runs[0].requests_per_copy!=null and .runs[1].requests_per_copy==null" results/*/result.json && grep -q "chat 4: not known" results/*/summary.md'
+percopy() { rm -rf p; mkdir -p p/raw; cp results/*/raw/*chat-1.* p/raw/; printf "$1" > p/raw/after-chat-1.txt; python3 summarize.py p --copies 2 --gpus 2 && [[ "$(jq -c '.runs[0].requests_per_copy' p/result.json)" == "$2" ]]; }
+line() { printf 'vllm:request_success_total{engine="%s",finished_reason="%s",model_name="bench"} %s\\n' "$@"; }
+printf "$(line 0 length 3; line 1 length 3)" > "$(echo results/*/raw)/before-chat-1.txt"
+ok "odd counters: not known, no crash"      'percopy "$(line 0 length 5; line 1 length NaN)" null && percopy "$(line 0 length 5; line 1 length +Inf)" null && percopy "$(line 0 length 5; line 1 length abc)" null && percopy "\\xff\\xfe" null && percopy "$(line 0 length 2; line 1 length 1)" null'
+ok "aborted requests don't count"           'percopy "$(line 0 length 5; line 0 abort 4; line 1 stop 4; line 1 error 1)" "[2,1]"'
+ok "two copies without a label: own name"   '[[ -d "$(echo results/*-2-copies)" ]] && grep -q -- "--data-parallel-size 2" "$FAKE/docker.log"'
+reset; FAKE_GPUS=2 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "two GPUs without --copies: split, as before" '[[ $rc == 0 ]] && grep "^docker run -d" "$FAKE/docker.log" | grep -q -- "--served-model-name bench --tensor-parallel-size 2 --max-model-len" && ! grep -q data-parallel "$FAKE/docker.log" && jq -e ".copies==1 and (.runs[0]|has(\"requests_per_copy\")|not)" results/*/result.json'
+nofit() { reset; FAKE_GPUS=$1 ./bench.sh --copies "$2" 1 > a.log 2>&1; [[ $? != 0 && ! -d results ]] && grep -q "fit: " a.log; }
+ok "copies that don't fit the GPUs: refuses" 'nofit 1 2 && nofit 3 2 && nofit 2 0 && nofit 2 x'
+
 starts() { grep -c "^docker run -d" "$FAKE/docker.log"; }
 ok "normal run: no retry recorded"          'jq -e ".gpu_lost_retries==0" $R0'
 reset; echo 1 > "$FAKE/gpu-lost"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
@@ -55,6 +70,40 @@ reset; echo 9 > "$FAKE/gpu-lost"; ./bench.sh --quick --profile chat 1 > a.log 2>
 ok "GPU lost twice: stops, clear message"   '[[ $rc != 0 && $(starts) == 2 ]] && grep -q "lost sight of the GPU again" a.log && grep -q "ValueError: vLLM needs Triton" a.log && [[ ! -e "$(echo results/*/result.json)" ]]'
 reset; touch "$FAKE/crash"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "other crash: no retry, first error shown" '[[ $rc != 0 && $(starts) == 1 ]] && grep -q "ValueError: disk is full" a.log && ! grep -q "lost sight" a.log'
+
+reset; echo 1 > "$FAKE/cuda-802"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "CUDA not ready at first: waits, then works" '[[ $rc == 0 && $(starts) == 1 ]] && grep -q "CUDA is ready after" a.log && grep -q "Fabric Manager at the first try" results/*/docker.txt && jq -e ".runs[0].failed==0" results/*/result.json'
+reset; echo 99 > "$FAKE/cuda-802"; CUDA_WAIT=5 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "CUDA never ready: stops before the download, clear message" '[[ $rc != 0 ]] && ! grep -q "^docker run -d\|snapshot_download" "$FAKE/docker.log" && grep -q "STOP.*CUDA doesn.t work on this machine" a.log && grep -q "Fabric Manager at the last try" results/*/docker.txt && ! grep -qE "^systemctl (re)?start" "$FAKE/docker.log"'
+reset; echo 100 > "$FAKE/cuda-odd"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "another answer from CUDA: carries on"    '[[ $rc == 0 && $(starts) == 1 ]] && grep -q "CUDA answered error 100 in the first check" a.log'
+reset; echo 1 > "$FAKE/cuda-802"; echo 100 > "$FAKE/cuda-odd"; ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "802, then another answer: doesn't say it's ready" '[[ $rc == 0 ]] && grep -q "CUDA answered error 100 in the first check" results/*/docker.txt && ! grep -q "CUDA is ready" a.log'
+reset; touch "$FAKE/cuda-stuck"; t=$SECONDS; CUDA_TRY=3 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "CUDA check stuck: ended, carries on"    '[[ $rc == 0 && $((SECONDS-t)) -lt 35 ]] && grep -q "Could not check CUDA first (no answer)" a.log'
+
+reset; FAKE_GPUS=2 FAKE_TEMP1=87 ./bench.sh --max-temp 85 --quick 1 2 > a.log 2>&1; rc=$?
+ok "a card too hot in the first test: stops there" '[[ $rc != 0 && ! -f "$FAKE/server.pid" && $(grep -c "^--- " a.log) == 1 && ! -e "$(echo results/*/result.json)" ]] && grep -q "STOP.*Card 1 reached 87 C in the first test" a.log && ls results/*/raw/chat-1.json results/*/raw/gpu-chat-1.csv'
+reset; FAKE_GPUS=2 FAKE_TEMP1=84 ./bench.sh --max-temp 85 --quick 1 > a.log 2>&1; rc=$?
+ok "cool enough: checked once, carries on"  '[[ $rc == 0 && $(grep -c "Heat check: the hottest card reached 84 C" a.log) == 1 ]] && jq -e "(.runs|length)==2 and all(.runs[]; .heat_slowdown_pct==0 and .max_temp_c==84)" results/*/result.json && ! grep -q "because of heat" results/*/summary.md'
+reset; FAKE_GPUS=2 FAKE_TEMP1=95 FAKE_REASON=0x0000000000000024 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "slowed by heat, no limit given: recorded, warns" '[[ $rc == 0 ]] && jq -e ".runs[0]|.heat_slowdown_pct==100 and .peak_mem_gb==58.6" results/*/result.json && grep -q "because of heat.*chat 1: 100%" results/*/summary.md'
+heat() { rm -rf p; mkdir -p p/raw; cp results/*/raw/chat-1.json p/raw/; cat > p/raw/gpu-chat-1.csv; python3 summarize.py p --max-temp 85; [[ "$(jq -c '.runs[0].heat_slowdown_pct' p/result.json)" == "$1" ]]; }
+ok "heat: one card can't tell, the other counts" 'printf "0, 100, 60, 100.0, 9, 1500, 0x0000000000000020\n1, 100, 90, 100.0, 9, [N/A], [N/A]\n" | heat 100 && grep -q "heat limit of 85 C.*chat 1: 90 C" p/summary.md'
+ok "heat: a short slowdown isn't rounded away" '{ echo "0, 100, 60, 100.0, 9, 1500, 0x0000000000000040"; for i in $(seq 299); do echo "0, 100, 60, 100.0, 9, 1500, 0x0000000000000004"; done; } | heat 1 && grep -q "because of heat" p/summary.md && ! grep -q "heat limit" p/summary.md'
+reset; FAKE_GPUS=2 FAKE_HOT_FROM=2 ./bench.sh --max-temp 85 --quick 1 > a.log 2>&1; rc=$?
+ok "too hot in a later test: warns, finishes" '[[ $rc == 0 && $(grep -c "WARNING: card 1 reached 88 C" a.log) == 1 && $(grep -c "Heat check:" a.log) == 1 ]] && jq -e "(.runs|length)==2" results/*/result.json && grep -q "heat limit of 85 C.*agent 1: 88 C" results/*/summary.md'
+reset; FAKE_GPUS=2 ./bench.sh --quick --profile chat 1 > a.log 2>&1
+ok "GPU IDs: in docker.txt and nowhere else" '[[ $(grep -cE "^[01], GPU-0000000[01]-fake-uuid, 165000000000[01], 00000000:0[01]:00.0$" results/*/docker.txt) == 2 ]] && [[ "$(grep -rlE "fake-uuid|16500000|00000000:0" results a.log)" == "$(ls results/*/docker.txt)" ]]'
+reset; FAKE_NO_IDS=1 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "GPU IDs not available: says so, carries on" '[[ $rc == 0 ]] && grep -q "nvidia-smi couldn.t give them" results/*/docker.txt'
+reset; FAKE_REASON=none ./bench.sh --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "driver can't give the reasons: the rest stays" '[[ $rc == 0 ]] && jq -e ".runs[0]|(has(\"heat_slowdown_pct\")|not) and .peak_mem_gb==29.3 and .max_temp_c==61 and .avg_watts==250" results/*/result.json && grep -q "Heat check" a.log && grep -q "can.t tell whether a card is slowed" a.log'
+reset; FAKE_NO_FIELD=throttle ./bench.sh --quick --profile chat 1 > a.log 2>&1
+ok "driver with only the new field name: works" 'jq -e ".runs[0].heat_slowdown_pct==0" results/*/result.json'
+reset; FAKE_GPUS=2 FAKE_TEMP1=87 ./bench.sh --gpus 1 --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "a hot card that isn't used doesn't stop the run" '[[ $rc == 0 ]] && grep -q "hottest card reached 61 C" a.log'
+reset; ./bench.sh --max-temp hot 1 > a.log 2>&1; ok "--max-temp needs a number" '[[ $? != 0 ]] && grep -q "must be a whole number" a.log'
 
 gone() { [[ $(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq '.data|length') == 0 ]]; }
 reset; ./lambda.sh run --quick 1 2 > a.log 2>&1; rc=$?
@@ -67,6 +116,15 @@ dogs() { pgrep -f "^bash $WORK/lambda.sh _watchdog"; }     # only our own, never
 ok "watchdog stopped afterwards"            '! dogs'
 ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
+refuses() { reset; echo 2 > "$FAKE/gpus"; ./lambda.sh run "$@" 1 > a.log 2>&1; [[ $? != 0 ]] && ! grep -q /launch "$FAKE/api.log"; }
+ok "wrong options: refused before renting"  'refuses --copies 3 && grep -q "fit: 2 GPU" a.log && refuses --gpus 1 --copies 2 && refuses --gpus 4 && refuses --copies x && refuses --copies 0 && refuses --max-temp hot && refuses --max-temp 9999'
+ok "user counts forgotten: refused before renting" 'reset; for o in "--copies 2" "--gpus 1" "--copies 2 --quick --max-temp 85"; do ./lambda.sh run $o > a.log 2>&1 && false; grep -q "end the command with the user counts" a.log || break; done; [[ "$o" == *85 ]] && grep -q "end the command" a.log && ! grep -q /launch "$FAKE/api.log"'
+reset; FAKE_GPUS=2 FAKE_TEMP1=87 ./lambda.sh run --copies 2 --max-temp 85 --quick 1 2 > a.log 2>&1; rc=$?
+ok "rented card too hot: files come home, terminated" '[[ $rc != 0 ]] && gone && ! dogs && grep -q "Card 1 reached 87 C" a.log && grep -q "No result.json. What was saved" a.log && ! grep -q "No results came back" a.log && grep -q fake-uuid results/*/docker.txt && ls results/*/raw/gpu-chat-1.csv && ! grep -q fake-uuid a.log'
+reset; echo 2 > "$FAKE/gpus"; FAKE_GPUS=2 ./lambda.sh run --copies 2 --quick --profile chat 1 > a.log 2>&1
+ok "rented, two copies without a label: own name" 'jq -e ".label|endswith(\", 2 copies\")" results/*/result.json && gone'
+reset; FAKE_GPUS=2 ./lambda.sh run --label "2x H100, a copy on each" --copies 2 --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "copies and a label with a comma reach the rented machine" '[[ $rc == 0 && -d "$(echo results/*-2x-h100-a-copy-on-each)" ]] && gone && ! dogs && jq -e ".label==\"2x H100, a copy on each\" and .copies==2 and (.runs[0].requests_per_copy|length)==2" results/*/result.json && grep -q "Heat check" a.log || { tail -20 a.log; false; }'
 once() { [[ $(starts) == 1 && $(grep -c "^docker pull" "$FAKE/docker.log") == 1 ]]; }     # bench.sh ran exactly once
 reset; echo 2 > "$FAKE/ssh-reset"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "SSH resets after the first answer: waits, then works" '[[ $rc == 0 && $(cat "$FAKE/ssh-reset") == 0 ]] && once && gone && ! dogs && [[ $(grep -c "stopped answering" a.log) == 1 ]] && ! grep -q WARNING a.log || { tail -20 a.log; false; }'
