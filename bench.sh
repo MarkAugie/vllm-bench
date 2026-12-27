@@ -9,7 +9,7 @@ set -Eeuo pipefail
 
 MODEL="meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 IMAGE="vllm/vllm-openai:muse-glimmer-15"
-LABEL="" ; PRICE="" ; PROFILE="both" ; OUT="" ; GPUS="" ; COPIES=1 ; MAX_MIN=120 ; FORCE=0 ; QUICK=0
+LABEL="" ; PRICE="" ; PROFILE="both" ; OUT="" ; GPUS="" ; COPIES=1 ; MAX_MIN=120 ; MAX_TEMP="" ; FORCE=0 ; QUICK=0
 MODEL_DIR="${HOME}/vllm-models"
 MEM_UTIL="0.90" ; CTX=16384 ; PORT=8000 ; SERVE_ARGS=()
 NAME="vllm-bench"
@@ -33,6 +33,8 @@ Options
                        (default 1). On 2 GPUs, --copies 2 puts a whole copy on each.
   --price X            dollars per hour, to work out cost per million tokens
   --max-minutes N      stop everything after N minutes (default 120)
+  --max-temp C         stop after the first test if a card reached C degrees in it: a badly
+                       cooled card slows itself down, and then the results say little (default: off)
   --quick              small, fast check that everything works (not for publishing)
   --serve-arg ARG      extra argument for "vllm serve" (repeat as needed)
   --image TAG          vLLM Docker image
@@ -54,6 +56,7 @@ while [[ $# -gt 0 ]]; do case "$1" in
   --copies) need "$@"; COPIES="$2"; shift 2;;
   --price) need "$@"; PRICE="$2"; shift 2;;
   --max-minutes) need "$@"; MAX_MIN="$2"; shift 2;;
+  --max-temp) need "$@"; MAX_TEMP="$2"; shift 2;;
   --serve-arg) need "$@"; SERVE_ARGS+=("$2"); shift 2;;
   --image) need "$@"; IMAGE="$2"; shift 2;;
   --out) need "$@"; OUT="$2"; shift 2;;
@@ -66,6 +69,7 @@ esac; done
 [[ ${#USERS[@]} -gt 0 ]] || { usage; die "give at least one user count at the end, e.g. 1 10 25 50"; }
 case "$PROFILE" in chat) PROFILES=(chat);; agent) PROFILES=(agent);; both) PROFILES=(chat agent);; *) die "--profile is chat, agent or both";; esac
 [[ "$MAX_MIN" =~ ^[1-9][0-9]*$ ]] || die "--max-minutes must be a whole number"
+[[ -z "$MAX_TEMP" || "$MAX_TEMP" =~ ^[1-9][0-9]*$ ]] || die "--max-temp must be a whole number"
 [[ -z "$PRICE" || "$PRICE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--price must be a number like 1.99"
 MAX_USERS=$(printf '%s\n' "${USERS[@]}" | sort -n | tail -1)
 
@@ -257,6 +261,17 @@ counters() {   # only a complete answer gets the real file name
   if curl -fsS -m 10 "http://127.0.0.1:${PORT}/metrics" > "$OUT/raw/$1.part" 2>/dev/null; then mv "$OUT/raw/$1.part" "$OUT/raw/$1.txt"
   else rm -f "$OUT/raw/$1.part"; echo "Could not read the counters of each copy ($1)."; fi
 }
+# The card's own reasons for running slower (heat, power and so on), if this driver can tell. An unknown field would cost us all the others.
+FIELDS=index,memory.used,temperature.gpu,power.draw,utilization.gpu REASONS=clocks.sm,clocks_throttle_reasons.active
+[[ "$(nvidia-smi --query-gpu=$REASONS --format=csv,noheader,nounits 2>/dev/null)" != *", 0x"* ]] || FIELDS+=",$REASONS"
+too_hot() {   # after the first test only
+  local hot
+  [[ -n "$MAX_TEMP" ]] || return 0
+  hot=$(awk -F', *' 'NF>=5 && $3 ~ /^[0-9]+$/ && $3+0>m {m=$3+0; c=$1} END {if (m) print m, c}' "$1")
+  [[ -n "$hot" ]] || { echo "Could not read the cards' temperature, so the heat check is skipped."; return 0; }
+  [[ "${hot% *}" -lt "$MAX_TEMP" ]] || die "Card ${hot#* } reached ${hot% *} C in the first test (the limit is ${MAX_TEMP} C). It is probably badly cooled and slows itself down, so this machine can't give a fair result. The measurements so far are in raw/ in the results folder."
+  echo "Heat check: the hottest card reached ${hot% *} C, below ${MAX_TEMP} C."; MAX_TEMP=""
+}
 for profile in "${PROFILES[@]}"; do
   if [[ $profile == chat ]]; then PREFIX=0; IN=1000; OUTLEN=250; else PREFIX=6000; IN=2000; OUTLEN=400; fi
   for u in "${USERS[@]}"; do
@@ -264,7 +279,7 @@ for profile in "${PROFILES[@]}"; do
     if [[ $QUICK -eq 1 ]]; then n=$(( u > 2 ? u : 2 )); OUTLEN=64; fi
     f="${profile}-${u}"
     echo "--- $profile, $u at once ($n requests)"
-    nvidia-smi --query-gpu=index,memory.used,temperature.gpu,power.draw,utilization.gpu \
+    nvidia-smi --query-gpu="$FIELDS" \
       --format=csv,noheader,nounits -l 1 > "$OUT/raw/gpu-$f.csv" 2>/dev/null & SAMPLER=$!
     counters "before-$f"
     # A different seed for each run, or the prompts repeat and vLLM answers from its prefix cache.
@@ -277,6 +292,7 @@ for profile in "${PROFILES[@]}"; do
       || { tail -20 "$OUT/raw/$f.log" >&2; die "the $f run failed"; }
     kill "$SAMPLER" 2>/dev/null || true; wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
     counters "after-$f"
+    too_hot "$OUT/raw/gpu-$f.csv"
     # Rewritten after every step, so a run cut short still leaves usable results.
     python3 "$HERE/summarize.py" "$OUT" --label "$LABEL" --model "$MODEL" --image "${DIGEST:-$IMAGE}" \
       --gpu "$GPU_NAME" --gpus "$GPUS" --copies "$COPIES" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" --retries "$RETRIES" \

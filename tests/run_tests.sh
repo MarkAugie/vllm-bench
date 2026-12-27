@@ -82,6 +82,16 @@ ok "802, then another answer: doesn't say it's ready" '[[ $rc == 0 ]] && grep -q
 reset; touch "$FAKE/cuda-stuck"; t=$SECONDS; CUDA_TRY=3 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "CUDA check stuck: ended, carries on"    '[[ $rc == 0 && $((SECONDS-t)) -lt 35 ]] && grep -q "Could not check CUDA first (answer: none)" a.log'
 
+reset; FAKE_GPUS=2 FAKE_TEMP1=87 ./bench.sh --max-temp 85 --quick 1 2 > a.log 2>&1; rc=$?
+ok "a card too hot in the first test: stops there" '[[ $rc != 0 && ! -f "$FAKE/server.pid" && $(grep -c "^--- " a.log) == 1 && ! -e "$(echo results/*/result.json)" ]] && grep -q "STOP.*Card 1 reached 87 C in the first test" a.log && ls results/*/raw/chat-1.json results/*/raw/gpu-chat-1.csv'
+reset; FAKE_GPUS=2 FAKE_TEMP1=84 ./bench.sh --max-temp 85 --quick 1 > a.log 2>&1; rc=$?
+ok "cool enough: checked once, carries on"  '[[ $rc == 0 && $(grep -c "Heat check: the hottest card reached 84 C" a.log) == 1 ]] && jq -e "(.runs|length)==2 and all(.runs[]; .heat_slowdown_pct==0 and .max_temp_c==84)" results/*/result.json && ! grep -q "because of heat" results/*/summary.md'
+reset; FAKE_GPUS=2 FAKE_TEMP1=95 FAKE_REASON=0x0000000000000024 ./bench.sh --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "slowed by heat, no limit given: recorded, warns" '[[ $rc == 0 ]] && jq -e ".runs[0]|.heat_slowdown_pct==100 and .peak_mem_gb==58.6" results/*/result.json && grep -q "because of heat.*chat 1: 100%" results/*/summary.md'
+reset; FAKE_REASON=none ./bench.sh --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "driver can't give the reasons: the rest stays" '[[ $rc == 0 ]] && jq -e ".runs[0]|(has(\"heat_slowdown_pct\")|not) and .peak_mem_gb==29.3 and .max_temp_c==61 and .avg_watts==250" results/*/result.json && grep -q "Heat check" a.log'
+reset; ./bench.sh --max-temp hot 1 > a.log 2>&1; ok "--max-temp needs a number" '[[ $? != 0 ]] && grep -q "must be a whole number" a.log'
+
 gone() { [[ $(curl -s -H "Authorization: Bearer test-key" $LAMBDA_API/instances | jq '.data|length') == 0 ]]; }
 reset; ./lambda.sh run --quick 1 2 > a.log 2>&1; rc=$?
 ok "lambda.sh: whole job works"             '[[ $rc == 0 ]] || { tail -30 a.log; false; }'
@@ -95,8 +105,8 @@ ok "API key not in the environment of ssh"  '[[ ! -f "$FAKE/key-in-env" ]]'
 ok "API key never sent to the machine"      '! grep -rq test-key "$FAKE/remote" "$FAKE/docker.log"'
 reset; FAKE_GPUS=2 ./lambda.sh run --copies 2 --quick --profile chat 1 > a.log 2>&1
 ok "rented, two copies without a label: own name" 'jq -e ".label|endswith(\", 2 copies\")" results/*/result.json && gone'
-reset; FAKE_GPUS=2 ./lambda.sh run --label "2x H100, a copy on each" --copies 2 --quick --profile chat 1 > a.log 2>&1; rc=$?
-ok "copies and a label with a comma reach the rented machine" '[[ $rc == 0 && -d "$(echo results/*-2x-h100-a-copy-on-each)" ]] && gone && ! dogs && jq -e ".label==\"2x H100, a copy on each\" and .copies==2 and (.runs[0].requests_per_copy|length)==2" results/*/result.json || { tail -20 a.log; false; }'
+reset; FAKE_GPUS=2 ./lambda.sh run --label "2x H100, a copy on each" --copies 2 --max-temp 85 --quick --profile chat 1 > a.log 2>&1; rc=$?
+ok "copies and a label with a comma reach the rented machine" '[[ $rc == 0 && -d "$(echo results/*-2x-h100-a-copy-on-each)" ]] && gone && ! dogs && jq -e ".label==\"2x H100, a copy on each\" and .copies==2 and (.runs[0].requests_per_copy|length)==2" results/*/result.json && grep -q "Heat check" a.log || { tail -20 a.log; false; }'
 once() { [[ $(starts) == 1 && $(grep -c "^docker pull" "$FAKE/docker.log") == 1 ]]; }     # bench.sh ran exactly once
 reset; echo 2 > "$FAKE/ssh-reset"; ./lambda.sh run --quick --profile chat 1 > a.log 2>&1; rc=$?
 ok "SSH resets after the first answer: waits, then works" '[[ $rc == 0 && $(cat "$FAKE/ssh-reset") == 0 ]] && once && gone && ! dogs && [[ $(grep -c "stopped answering" a.log) == 1 ]] && ! grep -q WARNING a.log || { tail -20 a.log; false; }'

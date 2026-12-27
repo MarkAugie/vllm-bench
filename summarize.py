@@ -19,14 +19,17 @@ out = pathlib.Path(a.folder)
 
 
 def gpu_stats(path):
-    """Memory in use (all cards added up), hottest card, average total power. Each value stands on its own:
+    """Memory in use (all cards added up), hottest card, average total power, and the share of the time that the card
+    slowed most by heat was slowed (its own signal, bits 0x20 and 0x40 in NVIDIA's nvml.h). Each value stands on its own:
     a card that doesn't report its power still gives memory and temperature."""
     cards = {}
     if path.exists():
         for row in csv.reader(path.open()):
-            if len(row) != 5:       # half-written last line
+            if len(row) not in (5, 7):       # half-written last line
                 continue
-            card = cards.setdefault(row[0].strip(), {"mem": [], "temp": [], "w": []})
+            card = cards.setdefault(row[0].strip(), {"mem": [], "temp": [], "w": [], "heat": []})
+            if len(row) == 7 and re.fullmatch(r" ?0x[0-9a-fA-F]{16}", row[6]):
+                card["heat"].append(bool(int(row[6], 16) & 0x60))
             for key, text in zip(("mem", "temp", "w"), row[1:4]):
                 try:
                     card[key].append(float(text))
@@ -40,6 +43,8 @@ def gpu_stats(path):
         stats["max_temp_c"] = max(max(c["temp"]) for c in cards if c["temp"])
     if cards and all(c["w"] for c in cards):
         stats["avg_watts"] = round(sum(sum(c["w"]) / len(c["w"]) for c in cards))
+    if cards and all(c["heat"] for c in cards):
+        stats["heat_slowdown_pct"] = round(max(100 * sum(c["heat"]) / len(c["heat"]) for c in cards))
     return stats
 
 
@@ -122,6 +127,9 @@ if a.retries:
 if a.copies > 1:
     shared = [f"{r['profile']} {r['users']}: {' + '.join(map(str, r['requests_per_copy'])) if r['requests_per_copy'] else 'not known'}" for r in runs]
     L += ["", f"{a.copies} separate copies of the model, {a.gpus // a.copies} GPU(s) each. Requests per copy, warm-ups included: {'; '.join(shared)}."]
+slowed = [f"{r['profile']} {r['users']}: {r['heat_slowdown_pct']}%" for r in runs if r.get("heat_slowdown_pct")]
+if slowed:
+    L += ["", f"**A card slowed itself down because of heat.** Share of the time, worst card: {'; '.join(slowed)}."]
 if a.quick:
     L += ["", "**Quick check only. Don't publish these numbers.**"]
 L += ["", "| Load | Users | Tokens/s, all | Tokens/s, each | First token (median) | First token (95%) | Memory reserved | Hottest | $ per 1M output tokens | Failed |",
