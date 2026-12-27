@@ -69,7 +69,7 @@ esac; done
 [[ ${#USERS[@]} -gt 0 ]] || { usage; die "give at least one user count at the end, e.g. 1 10 25 50"; }
 case "$PROFILE" in chat) PROFILES=(chat);; agent) PROFILES=(agent);; both) PROFILES=(chat agent);; *) die "--profile is chat, agent or both";; esac
 [[ "$MAX_MIN" =~ ^[1-9][0-9]*$ ]] || die "--max-minutes must be a whole number"
-[[ -z "$MAX_TEMP" || "$MAX_TEMP" =~ ^[1-9][0-9]*$ ]] || die "--max-temp must be a whole number"
+[[ -z "$MAX_TEMP" || "$MAX_TEMP" =~ ^[1-9][0-9]{1,2}$ ]] || die "--max-temp must be a whole number of degrees C, like 85"
 [[ -z "$PRICE" || "$PRICE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--price must be a number like 1.99"
 MAX_USERS=$(printf '%s\n' "${USERS[@]}" | sort -n | tail -1)
 
@@ -134,7 +134,13 @@ systemd_reloads() {
     grep -i 'reload' <<<"$log" || echo "none found (without sudo, some of the journal can be hidden)"
   else echo "the journal can't be read here"; fi
 }
-docker_details > "$OUT/docker.txt" || true
+# Which cards these are, so the maker or the rental company can find a bad one. Only here: never in result.json, the summary or on the screen.
+gpu_ids() {
+  local ids
+  echo; echo "GPU index, UUID, serial number, PCI address (don't publish):"
+  if ids=$(nvidia-smi --query-gpu=index,uuid,serial,pci.bus_id --format=csv,noheader 2>/dev/null) && [[ -n "$ids" ]]; then echo "$ids"; else echo "nvidia-smi couldn't give them"; fi
+}
+{ docker_details; gpu_ids; } > "$OUT/docker.txt" || true
 
 # ---------- always clean up ----------
 SAMPLER="" ; TIMER="" ; MAIN=$$
@@ -188,7 +194,8 @@ while CODE=$(cuda_code) || true; [[ "$CODE" == 802 ]]; do
   fi
   sleep 10; printf '.'
 done
-if [[ "$CODE" != 0 ]]; then echo "Could not check CUDA first (answer: ${CODE:-none}). Carrying on." | tee -a "$OUT/docker.txt"
+if [[ -z "$CODE" ]]; then echo "Could not check CUDA first (no answer). Carrying on." | tee -a "$OUT/docker.txt"
+elif [[ "$CODE" != 0 ]]; then echo "CUDA answered error $CODE in the first check. Carrying on." | tee -a "$OUT/docker.txt"
 elif [[ $WAITED -eq 1 ]]; then echo " CUDA is ready after $(( $(date +%s) - WAIT_FROM ))s." | tee -a "$OUT/docker.txt"; fi
 
 say "3/5 Getting the model (skipped if it's already in $MODEL_DIR)"
@@ -264,13 +271,18 @@ counters() {   # only a complete answer gets the real file name
 # The card's own reasons for running slower (heat, power and so on), if this driver can tell. An unknown field would cost us all the others.
 FIELDS=index,memory.used,temperature.gpu,power.draw,utilization.gpu REASONS=clocks.sm,clocks_throttle_reasons.active
 [[ "$(nvidia-smi --query-gpu=$REASONS --format=csv,noheader,nounits 2>/dev/null)" != *", 0x"* ]] || FIELDS+=",$REASONS"
-too_hot() {   # after the first test only
+FIRST=1
+too_hot() {   # stops only after the first test. Later it warns, because then most of the run is already paid for.
   local hot
   [[ -n "$MAX_TEMP" ]] || return 0
   hot=$(awk -F', *' 'NF>=5 && $3 ~ /^[0-9]+$/ && $3+0>m {m=$3+0; c=$1} END {if (m) print m, c}' "$1")
-  [[ -n "$hot" ]] || { echo "Could not read the cards' temperature, so the heat check is skipped."; return 0; }
+  [[ -n "$hot" ]] || { echo "Could not read the cards' temperature, so there is no heat check for this test."; FIRST=0; return 0; }
+  if [[ $FIRST -eq 0 ]]; then
+    [[ "${hot% *}" -lt "$MAX_TEMP" ]] || echo "WARNING: card ${hot#* } reached ${hot% *} C in this test (the limit is ${MAX_TEMP} C). It may be slowing itself down."
+    return 0
+  fi
   [[ "${hot% *}" -lt "$MAX_TEMP" ]] || die "Card ${hot#* } reached ${hot% *} C in the first test (the limit is ${MAX_TEMP} C). It is probably badly cooled and slows itself down, so this machine can't give a fair result. The measurements so far are in raw/ in the results folder."
-  echo "Heat check: the hottest card reached ${hot% *} C, below ${MAX_TEMP} C."; MAX_TEMP=""
+  echo "Heat check: the hottest card reached ${hot% *} C, below ${MAX_TEMP} C."; FIRST=0
 }
 for profile in "${PROFILES[@]}"; do
   if [[ $profile == chat ]]; then PREFIX=0; IN=1000; OUTLEN=250; else PREFIX=6000; IN=2000; OUTLEN=400; fi
@@ -295,7 +307,7 @@ for profile in "${PROFILES[@]}"; do
     too_hot "$OUT/raw/gpu-$f.csv"
     # Rewritten after every step, so a run cut short still leaves usable results.
     python3 "$HERE/summarize.py" "$OUT" --label "$LABEL" --model "$MODEL" --image "${DIGEST:-$IMAGE}" \
-      --gpu "$GPU_NAME" --gpus "$GPUS" --copies "$COPIES" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" --retries "$RETRIES" \
+      --gpu "$GPU_NAME" --gpus "$GPUS" --copies "$COPIES" --driver "$DRIVER" --wsl "$WSL" --price "${PRICE:-0}" --quick "$QUICK" --retries "$RETRIES" --max-temp "${MAX_TEMP:-0}" \
       --load-seconds "$LOAD_SECONDS" --download-seconds "$DL_SECONDS"
   done
 done

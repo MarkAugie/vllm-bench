@@ -2,7 +2,10 @@
 q="$*"
 case "$q" in
   *index,memory.used*) x=""; [[ "$q" != *throttle* ]] || x=", 1500, ${FAKE_REASON:-0x0000000000000004}"      # 0x4: the normal power limit
+    echo x >> "$FAKE/samplers"; [[ $(wc -l < "$FAKE/samplers") -lt ${FAKE_HOT_FROM:-99} ]] || FAKE_TEMP1=88      # hot from the Nth test on
     while :; do for i in $(seq 0 $((${FAKE_GPUS:-1} - 1))); do t=61; [[ $i != 1 ]] || t=${FAKE_TEMP1:-61}; echo "$i, 30000, $t, ${FAKE_POWER:-250.5}, 98$x"; done; sleep 1; done;;
+  *uuid,serial*) [[ -z "${FAKE_NO_IDS:-}" ]] || exit 6
+    for i in $(seq 0 $((${FAKE_GPUS:-1} - 1))); do echo "$i, GPU-0000000$i-fake-uuid, 165000000000$i, 00000000:0$i:00.0"; done;;
   *throttle*) [[ "${FAKE_REASON:-}" != none ]] || { echo 'Field "clocks_throttle_reasons.active" is not a valid field to query.'; exit 2; }
     echo "1500, 0x0000000000000000";;
   *memory.used*) echo "${FAKE_USED:-12}";;

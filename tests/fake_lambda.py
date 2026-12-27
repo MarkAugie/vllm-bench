@@ -15,6 +15,7 @@ class H(BaseHTTPRequestHandler):
         if on("api-down"): return self.out({"error": {"message": "down"}}, 503)
         p = self.path
         t = {"name": "gpu_1x_a100_sxm4", "description": "1x A100 (40 GB SXM4)", "price_cents_per_hour": 199}
+        if on("gpus"): t["specs"] = {"gpus": int(open(D + "/gpus").read())}
         if p == "/instance-types": return self.out({"data": {t["name"]: {"instance_type": t, "regions_with_capacity_available": [{"name": "us-east-1", "description": "Virginia, USA"}, {"name": "us-west-2", "description": "California, USA"}]}}})
         if p == "/ssh-keys": return self.out({"data": [{"name": "my-key"}]})
         if p == "/filesystems": return self.out({"data": [{"name": "models", "region": {"name": "us-east-1"}}]})

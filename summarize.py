@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Turn the raw vLLM benchmark files into result.json (for the web page) and summary.md (for people)."""
-import argparse, csv, datetime, json, pathlib, re
+import argparse, csv, datetime, json, math, pathlib, re
 
 p = argparse.ArgumentParser()
 p.add_argument("folder")
@@ -12,6 +12,7 @@ p.add_argument("--price", type=float, default=0)
 p.add_argument("--wsl", type=int, default=0)
 p.add_argument("--quick", type=int, default=0)
 p.add_argument("--retries", type=int, default=0)
+p.add_argument("--max-temp", type=int, default=0)
 p.add_argument("--load-seconds", type=int, default=0)
 p.add_argument("--download-seconds", type=int, default=0)
 a = p.parse_args()
@@ -20,7 +21,7 @@ out = pathlib.Path(a.folder)
 
 def gpu_stats(path):
     """Memory in use (all cards added up), hottest card, average total power, and the share of the time that the card
-    slowed most by heat was slowed (its own signal, bits 0x20 and 0x40 in NVIDIA's nvml.h). Each value stands on its own:
+    slowed most by heat was slowed, rounded up (its own signal, bits 0x20 and 0x40 in NVIDIA's nvml.h). Each value stands on its own:
     a card that doesn't report its power still gives memory and temperature."""
     cards = {}
     if path.exists():
@@ -43,8 +44,8 @@ def gpu_stats(path):
         stats["max_temp_c"] = max(max(c["temp"]) for c in cards if c["temp"])
     if cards and all(c["w"] for c in cards):
         stats["avg_watts"] = round(sum(sum(c["w"]) / len(c["w"]) for c in cards))
-    if cards and all(c["heat"] for c in cards):
-        stats["heat_slowdown_pct"] = round(max(100 * sum(c["heat"]) / len(c["heat"]) for c in cards))
+    if any(c["heat"] for c in cards):
+        stats["heat_slowdown_pct"] = max(math.ceil(100 * sum(c["heat"]) / len(c["heat"])) for c in cards if c["heat"])
     return stats
 
 
@@ -55,7 +56,7 @@ def per_copy(name):
         path, found = out / "raw" / f"{when}-{name}.txt", {}
         for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
             m = re.match(r'vllm:request_success_total\{(?:.*,)?engine="(\d+)".*\} (\S+)$', line)
-            if m and re.search(r'finished_reason="(stop|length)"', line):
+            if m and re.search(r'finished_reason="(stop|length|repetition)"', line):
                 found[int(m[1])] = found.get(int(m[1]), 0) + float(m[2])
         return found
     try:
@@ -128,6 +129,9 @@ if a.copies > 1:
     shared = [f"{r['profile']} {r['users']}: {' + '.join(map(str, r['requests_per_copy'])) if r['requests_per_copy'] else 'not known'}" for r in runs]
     L += ["", f"{a.copies} separate copies of the model, {a.gpus // a.copies} GPU(s) each. Requests per copy, warm-ups included: {'; '.join(shared)}."]
 slowed = [f"{r['profile']} {r['users']}: {r['heat_slowdown_pct']}%" for r in runs if r.get("heat_slowdown_pct")]
+hot = [f"{r['profile']} {r['users']}: {r['max_temp_c']:.0f} C" for r in runs if a.max_temp and r.get("max_temp_c", 0) >= a.max_temp]
+if hot:
+    L += ["", f"**A card reached the heat limit of {a.max_temp} C.** {'; '.join(hot)}."]
 if slowed:
     L += ["", f"**A card slowed itself down because of heat.** Share of the time, worst card: {'; '.join(slowed)}."]
 if a.quick:
