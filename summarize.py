@@ -124,7 +124,7 @@ result = {"schema": 1, "label": a.label, "date": datetime.date.today().isoformat
 
 L = [f"# {a.label}", "", f"{a.gpus}x {a.gpu}, driver {a.driver}{', WSL2' if a.wsl else ''}. Model `{a.model}`. {result['date']}.",
      "", "4-bit math: " + {"native": "native (stored and calculated in 4 bits)", "marlin": "Marlin (stored in 4 bits, calculated in 16)",
-                           "native+humming": "native (stored and calculated in 4 bits) for some layers, Humming (activations run as unquantized) for the others",
+                           "native+humming": "native (stored and calculated in 4 bits) for some layers, Humming (stored in 4 bits, 16-bit activations) for the others",
                            "humming": "Humming (stored in 4 bits, activations run as unquantized)",
                            "emulation": "emulation (slow)"}.get(path, "not known") + (f" ({', '.join(kernels)})." if kernels else ".")]
 if a.retries:

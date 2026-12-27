@@ -125,7 +125,7 @@ docker_details() {
   echo "Cgroup driver and version: $("${DOCKER[@]}" info --format '{{.CgroupDriver}}, v{{.CgroupVersion}}' 2>&1)"
   echo "Docker: $("${DOCKER[@]}" version --format 'client {{.Client.Version}}, server {{.Server.Version}}' 2>&1)"
   echo "runc: $("${DOCKER[@]}" info --format '{{.RuncCommit.ID}}' 2>&1)"
-  echo "NVIDIA Container Toolkit: $(nvidia-ctk --version 2>&1 | tr '\n' ' ')"
+  echo "NVIDIA Container Toolkit: $(if command -v nvidia-ctk >/dev/null; then nvidia-ctk --version 2>&1 | tr '\n' ' '; else echo "not installed here"; fi)"
 }
 systemd_reloads() {
   local log
