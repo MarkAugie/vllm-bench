@@ -85,6 +85,9 @@ def math_path(log):
         return None, []
     if all(k in NATIVE for k in kernels):
         return "native", kernels
+    # Blackwell cards: native for the layers the model file wants in full 4-bit math, Humming for those it wants with 16-bit activations.
+    if "HummingNvFp4LinearKernel" in kernels and all(k in NATIVE for k in kernels if k != "HummingNvFp4LinearKernel") and len(kernels) > 1:
+        return "native+humming", kernels
     # Humming is what vLLM picked on the H100. Its log says it runs the 4-bit activations "as unquantized", so it isn't native.
     return {("MarlinNvFp4LinearKernel",): "marlin", ("HummingNvFp4LinearKernel",): "humming",
             ("EmulationNvFp4LinearKernel",): "emulation"}.get(tuple(kernels)), kernels
@@ -121,6 +124,7 @@ result = {"schema": 1, "label": a.label, "date": datetime.date.today().isoformat
 
 L = [f"# {a.label}", "", f"{a.gpus}x {a.gpu}, driver {a.driver}{', WSL2' if a.wsl else ''}. Model `{a.model}`. {result['date']}.",
      "", "4-bit math: " + {"native": "native (stored and calculated in 4 bits)", "marlin": "Marlin (stored in 4 bits, calculated in 16)",
+                           "native+humming": "native (stored and calculated in 4 bits) for some layers, Humming (stored in 4 bits, 16-bit activations) for the others",
                            "humming": "Humming (stored in 4 bits, activations run as unquantized)",
                            "emulation": "emulation (slow)"}.get(path, "not known") + (f" ({', '.join(kernels)})." if kernels else ".")]
 if a.retries:

@@ -34,6 +34,9 @@ ok "math path: Marlin, from the server log" 'jq -e ".math_path==\"marlin\" and .
 path() { rm -rf p; mkdir -p p/raw; cp "$R"/raw/* p/raw/; FAKE_KERNEL=$1 docker logs x > p/server.log; python3 summarize.py p; [[ "$(jq -r .math_path p/result.json)" == "$2" ]]; }
 ok "math path: native, emulation, unknown"  'path CutlassNvFp4LinearKernel native && path EmulationNvFp4LinearKernel emulation && path FlashInferCuteDslNvFp4W4A16LinearKernel null && path "" null'
 ok "math path: Humming is its own path"     'path HummingNvFp4LinearKernel humming && grep -q "4-bit math: Humming" p/summary.md && path HummingMxfp8LinearKernel null'
+two() { path "$1 | m"$'\nINFO   linear    |   104 | '"$2" "$3"; }      # two kernels in one log
+ok "math path: native and Humming together" 'two HummingNvFp4LinearKernel FlashInferCutlassNvFp4LinearKernel native+humming && grep -q "4-bit math: native .* for some layers, Humming" p/summary.md && [[ "$(jq -c .math_kernels p/result.json)" == "[\"FlashInferCutlassNvFp4LinearKernel\",\"HummingNvFp4LinearKernel\"]" ]]'
+ok "math path: any other mix is unknown"    'two HummingNvFp4LinearKernel MarlinNvFp4LinearKernel null && two CutlassNvFp4LinearKernel MarlinNvFp4LinearKernel null && two CutlassNvFp4LinearKernel FlashInferCutlassNvFp4LinearKernel native'
 reset; FAKE_POWER="[N/A]" ./bench.sh --quick --profile chat 1 > a.log 2>&1
 ok "no power reading: memory and heat stay" 'jq -e ".runs[0]|.peak_mem_gb==29.3 and .max_temp_c==61 and (has(\"avg_watts\")|not)" results/*/result.json'
 
